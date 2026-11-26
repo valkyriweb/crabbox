@@ -87,7 +87,7 @@ func TestServedCreationUsesSharedBootstrapWithoutHostMounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	args := strings.Join(runner.args, "\n")
-	for _, expected := range []string{"CRABBOX_MANAGED_HOME=1", "--rm", "--cpu-shares\n2", "--cpus\n3", "--memory\n6g", "127.0.0.1::2222", "provider=serve", "crabbox.serve.machine=machine", servedNodeInstallScript, "umask 022", "CRABBOX_SERVE_DEADLINE=123"} {
+	for _, expected := range []string{"CRABBOX_MANAGED_HOME=1", "--rm", "--cpu-shares\n2", "--cpus\n3", "--memory\n6g", "127.0.0.1::2222", "provider=serve", "crabbox.serve.machine=machine", servedNodeInstallScript, "umask 022", "CRABBOX_SERVE_DEADLINE=123", "chmod 0755 /dev/pts"} {
 		if !strings.Contains(args, expected) {
 			t.Errorf("missing %q", expected)
 		}

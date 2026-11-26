@@ -37,6 +37,11 @@ printf '%s\n' "$CRABBOX_SERVE_DEADLINE" > /run/crabbox-serve-deadline
  kill -KILL -1
 ) &
 umask 022
+# Older gVisor versions apply the slave PTY mode to the guest mount root.
+# The runtime gives each served container its own devpts instance.
+if [ "$(stat -f -c %T /dev/pts 2>/dev/null)" = devpts ] && [ "$(stat -c %a /dev/pts 2>/dev/null)" = 620 ]; then
+ chmod 0755 /dev/pts || echo "crabbox serve: could not restore guest /dev/pts traversal" >&2
+fi
 # Never inherit host keys from a configured or prepared image.
 rm -f /etc/ssh/ssh_host_*
 if [ ! -f /etc/ssh/ssh_host_ed25519_key ] && command -v ssh-keygen >/dev/null 2>&1; then
