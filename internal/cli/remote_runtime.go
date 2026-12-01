@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"os/exec"
 	"strconv"
 	"strings"
 	"time"
@@ -54,7 +55,7 @@ func (r *remoteNativeRuntime) close(ctx context.Context) error {
 	if isWindowsNativeTarget(r.target) {
 		err = r.runWindows(cleanupCtx, windowsFilesystemRemoveScript(r), io.Discard)
 	} else {
-		err = r.runPOSIX(cleanupCtx, nativeRuntimeRemoveScript(r.nonce), io.Discard)
+		err = r.removePOSIXRuntime(cleanupCtx)
 	}
 	if err != nil {
 		return fmt.Errorf("remote runtime staging cleanup unconfirmed for %s: %w", r.path, err)
@@ -62,7 +63,38 @@ func (r *remoteNativeRuntime) close(ctx context.Context) error {
 	return nil
 }
 
+func (r *remoteNativeRuntime) removePOSIXRuntime(ctx context.Context) error {
+	script := nativeRuntimeRemoveScript(r.nonce)
+	var outcome error
+	// Removal is idempotent and revalidates the owned directory and nonce.
+	for attempt := 0; attempt < 2; attempt++ {
+		stderr := newSynchronizedBuffer(4096)
+		err := r.runPOSIXWithStderr(ctx, script, io.Discard, &stderr)
+		if err == nil {
+			return nil
+		}
+		var exit *exec.ExitError
+		retry := ctx.Err() == nil && errors.As(err, &exit) && exit.ExitCode() == 255
+		diagnostic, truncated := stderr.boundedString()
+		if truncated {
+			// The prefix may end in a partial credential that redaction cannot match.
+			err = fmt.Errorf("%w (SSH stderr exceeded 4096 bytes)", err)
+		} else if diagnostic = strings.TrimSpace(redactSSHTransportDiagnostic(r.target, diagnostic)); diagnostic != "" {
+			err = fmt.Errorf("%w (SSH stderr: %q)", err, diagnostic)
+		}
+		outcome = errors.Join(outcome, err)
+		if !retry {
+			break
+		}
+	}
+	return outcome
+}
+
 func (r *remoteNativeRuntime) runPOSIX(ctx context.Context, script string, stdout io.Writer) error {
+	return r.runPOSIXWithStderr(ctx, script, stdout, io.Discard)
+}
+
+func (r *remoteNativeRuntime) runPOSIXWithStderr(ctx context.Context, script string, stdout, stderr io.Writer) error {
 	command := remotePOSIXControlCommand(script)
 	if isWindowsWSL2Target(r.target) {
 		budget, err := nativeRuntimeTransportBudget(ctx)
@@ -75,7 +107,7 @@ func (r *remoteNativeRuntime) runPOSIX(ctx context.Context, script string, stdou
 		}
 	}
 	transport := sshTransportPreparation{command: command}
-	_, err := transport.runOnce(ctx, r.target, "2", "1", stdout, io.Discard, false)
+	_, err := transport.runOnce(ctx, r.target, "2", "1", stdout, stderr, false)
 	if err == nil {
 		err = context.Cause(ctx)
 	}
