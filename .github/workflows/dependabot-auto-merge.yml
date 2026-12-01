@@ -55,6 +55,15 @@ jobs:
             exit 0
           fi
 
+          # Runtime pin bumps require their image smoke and human review. Leave all
+          # existing non-runtime Dependabot PRs on the normal path. Fetch failures
+          # fail closed; the later match-head-commit also fences concurrent edits.
+          files_json="$(gh api --paginate --slurp "/repos/$REPOSITORY/pulls/$PR_NUMBER/files?per_page=100")"
+          if [ "$(jq '[.[][] | select([.filename, .previous_filename // ""] | any(startswith("recipes/oci/pi-autoresearch/")))] | length' <<<"$files_json")" -gt 0 ]; then
+            echo "Skipping automatic merge for the Pi runtime image."
+            exit 0
+          fi
+
           # Managed default setup leaves another workflow named CodeQL; select the source file.
           for _ in {1..90}; do
             codeql_json="$(
