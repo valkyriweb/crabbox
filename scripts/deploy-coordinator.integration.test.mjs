@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -259,21 +259,12 @@ globalThis.fetch = (input, init) => {
   return { directory, worker, state, requests, unexpected, uploads, run, eventFile, api };
 }
 
-test("shipped CLI and real Wrangler preserve the complete existing policy over HTTP (base guard fails, head passes)", async (t) => {
+test("shipped CLI and real Wrangler preserve the complete existing policy over HTTP", async (t) => {
   const f = await fixture(t);
-  const base = execFileSync(
-    "git",
-    [
-      "show",
-      "bde928e4f6855217503c32d62a9c5a66872c68eb:scripts/verify-coordinator-lease-policy.mjs",
-    ],
-    { cwd: repo },
-  );
-  const file = path.join(f.directory, "scripts/base-policy-guard.mjs");
-  fs.writeFileSync(file, base);
-  // The parent guard sees the same existing policy and source with no override.
-  // Its CLI rejects before any write; the current shipped deploy CLI must carry it.
-  const baseCheck = await new Promise((resolve, reject) => {
+  const file = path.join(f.directory, "scripts/verify-coordinator-lease-policy.mjs");
+  // The standalone guard rejects the mismatch before any write. The deploy CLI
+  // must explicitly carry the live policy into its staged configuration.
+  const guardCheck = await new Promise((resolve, reject) => {
     const hook = path.join(f.directory, "transport.mjs");
     const child = spawn(process.execPath, [file], {
       env: {
@@ -292,8 +283,8 @@ test("shipped CLI and real Wrangler preserve the complete existing policy over H
     child.on("error", reject);
     child.on("close", (code) => resolve({ code, stderr }));
   });
-  assert.equal(baseCheck.code, 1);
-  assert.match(baseCheck.stderr, /Live and source lease policy differ/);
+  assert.equal(guardCheck.code, 1);
+  assert.match(guardCheck.stderr, /Live and source lease policy differ/);
   assert.equal(f.requests.length, 1);
   assert.ok(f.requests.every((r) => r.method === "GET"));
   const result = await f.run();
