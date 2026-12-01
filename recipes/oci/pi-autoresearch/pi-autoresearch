@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+root=/opt/crabbox/pi-autoresearch
+package="$root/node_modules/pi-autoresearch"
+export PI_SKIP_VERSION_CHECK=1 PI_TELEMETRY=0
+export PATH="$root/node/bin:$PATH"
+exec "$root/node_modules/.bin/pi" --no-extensions --no-mcp --no-skills \
+  -e "$package/extensions/pi-autoresearch/index.ts" \
+  --skill "$package/skills/autoresearch-create" \
+  --skill "$package/skills/autoresearch-finalize" \
+  --skill "$package/skills/autoresearch-hooks" "$@"
