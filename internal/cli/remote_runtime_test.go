@@ -100,7 +100,7 @@ exit 255
 				t.Fatal(err)
 			}
 			r := remoteNativeRuntime{
-				target: SSHTarget{User: "fixture", Host: "127.0.0.1", Port: 22, TargetOS: targetLinux,
+				target: SSHTarget{User: "fixture", Host: "127.0.0.1", Port: "22", TargetOS: targetLinux,
 					NoControlMaster: true, DiagnosticSecrets: []string{"fixture-credential"}},
 				nonce: "abc123", path: "/tmp/crabbox-runtime-abc123/crabbox",
 			}
