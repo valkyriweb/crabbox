@@ -1,0 +1,26 @@
+name: Pi Autoresearch OCI image
+on:
+  pull_request:
+    paths:
+      - 'recipes/oci/pi-autoresearch/**'
+      - '.github/workflows/pi-autoresearch-image.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and test exact pinned packages without credentials or provider calls
+        run: |
+          set -euo pipefail
+          recipe=recipes/oci/pi-autoresearch
+          docker build --platform linux/amd64 -t crabbox-pi-autoresearch:test "$recipe"
+          docker run --rm -i --network none --user 10001:10001 \
+            crabbox-pi-autoresearch:test sh -s < "$recipe/smoke.sh"
