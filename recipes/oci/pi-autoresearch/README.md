@@ -32,3 +32,16 @@ donor's image while it has active leases. In a configured lease with a working
 Git repository, run the launcher for Pi with the pinned extension available;
 supply the model configuration through the normal scoped mechanism, not image
 build arguments or layers.
+
+The **Pi Autoresearch OCI image** workflow exports the exact image after the
+offline smoke passes. Download the `crabbox-pi-autoresearch-linux-amd64`
+artifact from a verified run on the expected source revision. Then run:
+
+```sh
+sha256sum -c checksums.txt
+docker load -i image.tar.gz
+test "$(docker image inspect --format '{{.Id}}' crabbox-pi-autoresearch:2.0.0)" = "$(cat IMAGE-ID)"
+```
+
+The artifact expires after seven days. It is not pushed to a registry or
+promoted to a shared donor.

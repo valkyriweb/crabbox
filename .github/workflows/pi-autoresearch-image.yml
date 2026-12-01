@@ -24,3 +24,19 @@ jobs:
           docker build --platform linux/amd64 -t crabbox-pi-autoresearch:test "$recipe"
           docker run --rm -i --network none --user 10001:10001 \
             crabbox-pi-autoresearch:test sh -s < "$recipe/smoke.sh"
+      - name: Export the smoke-tested opt-in image
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/pi-autoresearch-image"
+          cd "$RUNNER_TEMP/pi-autoresearch-image"
+          docker tag crabbox-pi-autoresearch:test crabbox-pi-autoresearch:2.0.0
+          docker image inspect --format '{{.Id}}' crabbox-pi-autoresearch:2.0.0 > IMAGE-ID
+          docker save crabbox-pi-autoresearch:2.0.0 | gzip -n > image.tar.gz
+          sha256sum image.tar.gz > checksums.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: crabbox-pi-autoresearch-linux-amd64
+          path: ${{ runner.temp }}/pi-autoresearch-image/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
