@@ -16,7 +16,8 @@ func TestStaticClaimCannotRestoreExcludedSSHPort(t *testing.T) {
 		t.Run(source, func(t *testing.T) {
 			cfg := core.BaseConfig()
 			cfg.Provider, cfg.Static.Host = "ssh", "localhost"
-			want := "22"
+			// The fork's implicit loopback endpoint excludes the host's port 22.
+			want := "2222"
 			if source == "static" {
 				cfg.Static.Port, want = "2224", "2224"
 			}
