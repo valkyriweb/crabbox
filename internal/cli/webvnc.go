@@ -806,9 +806,11 @@ func (w webVNCRedactingWriter) Write(data []byte) (int, error) {
 		trimmed := strings.TrimSpace(line)
 		for _, prefix := range []string{"password:", "username:", "webvnc:", "opened:"} {
 			if strings.HasPrefix(trimmed, prefix) {
-				if (prefix == "webvnc:" || prefix == "opened:") &&
-					!webVNCOutputIsURL(strings.TrimSpace(strings.TrimPrefix(trimmed, prefix))) {
-					break
+				if prefix == "webvnc:" || prefix == "opened:" {
+					value := strings.TrimSpace(strings.TrimPrefix(trimmed, prefix))
+					if !webVNCOutputURLNeedsRedaction(value) {
+						break
+					}
 				}
 				ending := ""
 				if strings.HasSuffix(line, "\n") {
@@ -826,9 +828,13 @@ func (w webVNCRedactingWriter) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-func webVNCOutputIsURL(value string) bool {
-	parsed, err := url.Parse(strings.TrimSpace(value))
-	return err == nil && parsed.IsAbs() && parsed.Host != ""
+func webVNCOutputURLNeedsRedaction(value string) bool {
+	parsed, err := url.Parse(value)
+	if err != nil || !parsed.IsAbs() || parsed.Host == "" {
+		return false
+	}
+	port, err := strconv.Atoi(parsed.Port())
+	return err != nil || port < 1 || port > 65535 || value != directSSHWebVNCURL(strconv.Itoa(port))
 }
 
 func webVNCPortalCredentials(target SSHTarget, endpoint vncEndpoint, username, password string) (string, string) {
@@ -3403,15 +3409,15 @@ func (a App) directSSHWebVNC(ctx context.Context, cfg Config, id, localPort stri
 	if err := verifyVNCForegroundTunnelListener(tunnel, tunnelPort); err != nil {
 		return Exit(5, "verify direct SSH WebVNC tunnel after authentication: %v", err)
 	}
-	viewerURL := directSSHWebVNCURL(localPort)
 	fmt.Fprintln(a.Stdout, "bridge: connected; keep this process running while using WebVNC")
-	fmt.Fprintf(a.Stdout, "webvnc: %s\n", viewerURL)
-	fmt.Fprintf(a.Stdout, "password: %s\n", password)
+	var opener func(string) error
 	if openViewer {
-		if err := openLocalURLWithEnvironment(viewerURL, target.ChildEnvDenylist...); err != nil {
-			return err
+		opener = func(viewerURL string) error {
+			return openLocalURLWithEnvironment(viewerURL, target.ChildEnvDenylist...)
 		}
-		fmt.Fprintf(a.Stdout, "opened: %s\n", viewerURL)
+	}
+	if err := writeDirectSSHWebVNCViewer(a.Stdout, localPort, password, opener); err != nil {
+		return err
 	}
 	select {
 	case <-ctx.Done():
@@ -3597,8 +3603,9 @@ func (a App) directSSHWebVNCStatus(ctx context.Context, cfg Config, id, localPor
 		fmt.Fprintln(a.Stdout, "ssh tunnel: unavailable (remote WebVNC stopped)")
 	}
 	if authenticated {
-		fmt.Fprintf(a.Stdout, "webvnc: %s\n", directSSHWebVNCURL(localPort))
-		fmt.Fprintf(a.Stdout, "password: %s\n", password)
+		if err := writeDirectSSHWebVNCViewer(a.Stdout, localPort, password, nil); err != nil {
+			return err
+		}
 	}
 	fmt.Fprintf(a.Stdout, "fallback: %s\n", nativeVNCOpenCommand(cfg, target, leaseID))
 	return nil
@@ -3647,6 +3654,19 @@ func (a App) directSSHWebVNCReset(ctx context.Context, cfg Config, id string, op
 	routing := webVNCBridgeRouting(cfg, target, leaseID, false, false)
 	command := append([]string{"crabbox", "webvnc"}, routing.Args...)
 	fmt.Fprintf(a.Stdout, "webvnc: run %s\n", routing.ShellCommand(command))
+	return nil
+}
+
+func writeDirectSSHWebVNCViewer(out io.Writer, localPort, password string, opener func(string) error) error {
+	viewerURL := directSSHWebVNCURL(localPort)
+	fmt.Fprintf(out, "webvnc: %s\n", viewerURL)
+	fmt.Fprintf(out, "password: %s\n", password)
+	if opener != nil {
+		if err := opener(viewerURL); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "opened: %s\n", viewerURL)
+	}
 	return nil
 }
 

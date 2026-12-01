@@ -683,6 +683,84 @@ func TestWebVNCCredentialOutputDefaultsToRedacted(t *testing.T) {
 	}
 }
 
+func TestDirectSSHWebVNCViewerOutputKeepsPasswordOutOfURLs(t *testing.T) {
+	const password = "fixture+p@ss word"
+	const port = "5901"
+	for _, launch := range []bool{false, true} {
+		for _, redact := range []bool{false, true} {
+			t.Run(fmt.Sprintf("launch=%t/redact=%t", launch, redact), func(t *testing.T) {
+				var output bytes.Buffer
+				var writer io.Writer = &output
+				if redact {
+					writer = webVNCRedactingWriter{Writer: writer}
+				}
+				assertClean := func(value string) {
+					t.Helper()
+					if strings.Contains(value, password) || strings.Contains(value, url.QueryEscape(password)) || strings.Contains(value, "password=") {
+						t.Fatalf("password leaked into URL or opener arguments: %q", value)
+					}
+				}
+				viewerURL := directSSHWebVNCURL(port)
+				opened := 0
+				var opener func(string) error
+				if launch {
+					opener = func(value string) error {
+						opened++
+						assertClean(value)
+						name, args := openURLCommand(value)
+						if name != "" && !slices.Contains(args, viewerURL) {
+							t.Fatalf("viewer URL absent from opener arguments: %q", args)
+						}
+						for _, arg := range args {
+							assertClean(arg)
+						}
+						if value != viewerURL {
+							t.Fatalf("opener got %q, want %q", value, viewerURL)
+						}
+						return nil
+					}
+				}
+				if err := writeDirectSSHWebVNCViewer(writer, port, password, opener); err != nil {
+					t.Fatal(err)
+				}
+				passwordLine := password
+				if redact {
+					passwordLine = "[redacted]"
+				}
+				want := fmt.Sprintf("webvnc: %s\npassword: %s\n", viewerURL, passwordLine)
+				if launch {
+					want += "opened: " + viewerURL + "\n"
+				}
+				if (opened == 1) != launch || output.String() != want {
+					t.Fatalf("opened=%d output=%q; want %q", opened, output.String(), want)
+				}
+				for _, line := range strings.Split(output.String(), "\n") {
+					if strings.HasPrefix(line, "webvnc:") || strings.HasPrefix(line, "opened:") {
+						assertClean(line)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestWebVNCViewerURLRedactionRejectsNonCanonicalLoopbackURLs(t *testing.T) {
+	viewerURL := directSSHWebVNCURL("5901")
+	for _, value := range []string{
+		viewerURL + "&password=fixture",
+		viewerURL + "#handoff=fixture",
+		strings.Replace(viewerURL, "http://", "http://user:fixture@", 1),
+		strings.Replace(viewerURL, "port=5901", "port=5902", 1),
+	} {
+		var output bytes.Buffer
+		writer := webVNCRedactingWriter{Writer: &output}
+		fmt.Fprintf(writer, "webvnc: %s\nopened: %s\n", value, value)
+		if got := output.String(); got != "webvnc: [redacted]\nopened: [redacted]\n" {
+			t.Fatalf("noncanonical URL not redacted: %q", got)
+		}
+	}
+}
+
 func TestWebVNCPortalCredentialsOmitMacOSARDAccount(t *testing.T) {
 	username, password := webVNCPortalCredentials(
 		SSHTarget{TargetOS: targetMacOS},
