@@ -4,6 +4,11 @@ on:
     paths:
       - 'recipes/oci/pi-autoresearch/**'
       - '.github/workflows/pi-autoresearch-image.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'recipes/oci/pi-autoresearch/**'
+      - '.github/workflows/pi-autoresearch-image.yml'
   workflow_dispatch:
 
 permissions:
@@ -27,11 +32,21 @@ jobs:
       - name: Export the smoke-tested opt-in image
         run: |
           set -euo pipefail
+          tag="$(node -e '
+            const d = require("./recipes/oci/pi-autoresearch/package.json").dependencies;
+            const pi = d["@earendil-works/pi-coding-agent"];
+            const ext = d["pi-autoresearch"];
+            if (![pi, ext].every(v => typeof v === "string" && /^[0-9]+\.[0-9]+\.[0-9]+$/.test(v))) {
+              throw new Error("Pi and its extension must use exact stable versions");
+            }
+            console.log("crabbox-pi-autoresearch:" + ext + "-pi" + pi);
+          ')"
           mkdir -p "$RUNNER_TEMP/pi-autoresearch-image"
           cd "$RUNNER_TEMP/pi-autoresearch-image"
-          docker tag crabbox-pi-autoresearch:test crabbox-pi-autoresearch:2.0.0
-          docker image inspect --format '{{.Id}}' crabbox-pi-autoresearch:2.0.0 > IMAGE-ID
-          docker save crabbox-pi-autoresearch:2.0.0 | gzip -n > image.tar.gz
+          printf '%s\n' "$tag" > IMAGE-TAG
+          docker tag crabbox-pi-autoresearch:test "$tag"
+          docker image inspect --format '{{.Id}}' "$tag" > IMAGE-ID
+          docker save "$tag" | gzip -n > image.tar.gz
           sha256sum image.tar.gz > checksums.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

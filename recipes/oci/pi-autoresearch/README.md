@@ -40,8 +40,18 @@ artifact from a verified run on the expected source revision. Then run:
 ```sh
 sha256sum -c checksums.txt
 docker load -i image.tar.gz
-test "$(docker image inspect --format '{{.Id}}' crabbox-pi-autoresearch:2.0.0)" = "$(cat IMAGE-ID)"
+test "$(docker image inspect --format '{{.Id}}' "$(cat IMAGE-TAG)")" = "$(cat IMAGE-ID)"
 ```
 
-The artifact expires after seven days. It is not pushed to a registry or
-promoted to a shared donor.
+The artifact includes both runtime versions in its Docker tag and expires
+after seven days. It is not pushed to a registry or promoted to a shared donor.
+
+## Keeping Pi current
+
+Dependabot checks this recipe's exact upstream Pi pin daily and opens a
+version-and-lockfile PR when it finds a new release. The same offline
+registration smoke tests the proposed Pi against the pinned autoresearch
+extension. This path is excluded from the repository's general Dependabot
+auto-merge job. Review a green update, then merge it to build a fresh
+artifact automatically. Promotion to a shared donor is separate; use the
+qualified artifact's digest rather than a floating `latest` tag.
