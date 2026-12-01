@@ -67,6 +67,58 @@ func nativeRuntimeTestTarget(t *testing.T, checksumTool, gzipTool bool) SSHTarge
 	return SSHTarget{User: "fixture", Host: "127.0.0.1", Port: startTCPReadinessFixture(t), TargetOS: targetLinux, NoControlMaster: true}
 }
 
+func TestNativeRuntimeCleanupSSH(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX SSH fixture")
+	}
+	for _, tc := range []struct {
+		name, mode, calls string
+		wantError         bool
+	}{
+		{name: "retry succeeds", mode: "recover", calls: "xx"},
+		{name: "retry fails", mode: "disconnect", calls: "xx", wantError: true},
+		{name: "remote refusal is not retried", mode: "refuse", calls: "x", wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			calls := filepath.Join(root, "calls")
+			t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("CLEANUP_CALLS", calls)
+			t.Setenv("CLEANUP_MODE", tc.mode)
+			isolateRunTestUserDirs(t, root)
+			shim := `#!/bin/sh
+if [ "$CLEANUP_MODE" = recover ] && [ -f "$CLEANUP_CALLS" ]; then
+  printf x >> "$CLEANUP_CALLS"
+  exit 0
+fi
+printf x >> "$CLEANUP_CALLS"
+printf '%s\n' 'fixture SSH diagnostic, token=fixture-credential' >&2
+if [ "$CLEANUP_MODE" = refuse ]; then exit 74; fi
+exit 255
+`
+			if err := os.WriteFile(filepath.Join(root, "ssh"), []byte(shim), 0700); err != nil {
+				t.Fatal(err)
+			}
+			r := remoteNativeRuntime{
+				target: SSHTarget{User: "fixture", Host: "127.0.0.1", Port: "22", TargetOS: targetLinux,
+					NoControlMaster: true, DiagnosticSecrets: []string{"fixture-credential"}},
+				nonce: "abc123", path: "/tmp/crabbox-runtime-abc123/crabbox",
+			}
+			err := r.close(t.Context())
+			if (err != nil) != tc.wantError {
+				t.Fatalf("close error = %v, want error = %v", err, tc.wantError)
+			}
+			if err != nil && (!strings.Contains(err.Error(), "fixture SSH diagnostic") || strings.Contains(err.Error(), "fixture-credential")) {
+				t.Fatalf("missing or unredacted SSH diagnostic: %v", err)
+			}
+			got, err := os.ReadFile(calls)
+			if err != nil || string(got) != tc.calls {
+				t.Fatalf("cleanup calls = %q, read error = %v; want %q", got, err, tc.calls)
+			}
+		})
+	}
+}
+
 func TestNativeRuntimeUploadAndVerification(t *testing.T) {
 	for _, tc := range []struct {
 		name                                 string
