@@ -3403,7 +3403,7 @@ func (a App) directSSHWebVNC(ctx context.Context, cfg Config, id, localPort stri
 	if err := verifyVNCForegroundTunnelListener(tunnel, tunnelPort); err != nil {
 		return Exit(5, "verify direct SSH WebVNC tunnel after authentication: %v", err)
 	}
-	viewerURL := directSSHWebVNCURL(localPort, password)
+	viewerURL := directSSHWebVNCURL(localPort)
 	fmt.Fprintln(a.Stdout, "bridge: connected; keep this process running while using WebVNC")
 	fmt.Fprintf(a.Stdout, "webvnc: %s\n", viewerURL)
 	fmt.Fprintf(a.Stdout, "password: %s\n", password)
@@ -3597,7 +3597,7 @@ func (a App) directSSHWebVNCStatus(ctx context.Context, cfg Config, id, localPor
 		fmt.Fprintln(a.Stdout, "ssh tunnel: unavailable (remote WebVNC stopped)")
 	}
 	if authenticated {
-		fmt.Fprintf(a.Stdout, "webvnc: %s\n", directSSHWebVNCURL(localPort, password))
+		fmt.Fprintf(a.Stdout, "webvnc: %s\n", directSSHWebVNCURL(localPort))
 		fmt.Fprintf(a.Stdout, "password: %s\n", password)
 	}
 	fmt.Fprintf(a.Stdout, "fallback: %s\n", nativeVNCOpenCommand(cfg, target, leaseID))
@@ -3650,7 +3650,7 @@ func (a App) directSSHWebVNCReset(ctx context.Context, cfg Config, id string, op
 	return nil
 }
 
-func directSSHWebVNCURL(localPort, password string) string {
+func directSSHWebVNCURL(localPort string) string {
 	values := url.Values{}
 	values.Set("host", "127.0.0.1")
 	values.Set("port", localPort)
@@ -3661,9 +3661,6 @@ func directSSHWebVNCURL(localPort, password string) string {
 	values.Set("resize", "scale")
 	values.Set("compression", "0")
 	values.Set("quality", "6")
-	if strings.TrimSpace(password) != "" {
-		values.Set("password", strings.TrimSpace(password))
-	}
 	return "http://127.0.0.1:" + localPort + "/vnc.html?" + values.Encode()
 }
 
