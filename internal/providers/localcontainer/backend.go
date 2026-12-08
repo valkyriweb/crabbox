@@ -2012,7 +2012,7 @@ func (b *backend) createContainerWithOptions(ctx context.Context, cfg core.Confi
 		args = append(args, "-v", vol)
 	}
 	if served != nil {
-		script := servedWatchdog + "\n" + containerBootstrapScript(servedNodeInstallScript)
+		script := servedWatchdog + "\n" + containerBootstrapScript(servedNodeInstallScript+"\n"+servedHostKeyGenerateScript)
 		runtimeImage := cfg.LocalContainer.Image
 		if served.runtimeImage != "" {
 			runtimeImage = served.runtimeImage
@@ -3449,9 +3449,44 @@ home_dir="$(getent passwd "$user" | cut -d: -f6)"
 if [ -z "$home_dir" ]; then
   home_dir="/home/$user"
 fi
-# Named cache mounts can create the home before useradd runs.
+# Named cache mounts can create the home and intermediate parent directories
+# before useradd runs. Own those directories without recursing into mounted
+# cache volumes, which may be multi-GB and concurrently mutated by sibling leases.
 if [ "${CRABBOX_MANAGED_HOME:-0}" = "1" ]; then
-  chown -R "$user" "$home_dir"
+  home_clean="${home_dir%/}"
+  [ -n "$home_clean" ] || home_clean=/
+  chown "$user" "$home_clean"
+  env | sed -n 's/^CRABBOX_CACHE_VOLUME_PATH_[0-9][0-9]*=//p' | while IFS= read -r cache_path; do
+    [ -n "$cache_path" ] || continue
+    p="${cache_path%/}"
+    while [ -n "$p" ] && [ "$p" != "/" ] && [ "$p" != "$home_clean" ]; do
+      case "$p" in
+        "$home_clean"/*)
+          [ ! -e "$p" ] || chown "$user" "$p"
+          p="${p%/*}"
+          ;;
+        *)
+          break
+          ;;
+      esac
+    done
+  done
+  for home_entry in "$home_clean"/* "$home_clean"/.[!.]* "$home_clean"/..?*; do
+    [ -e "$home_entry" ] || [ -L "$home_entry" ] || continue
+    overlaps_cache=0
+    while IFS= read -r cache_path; do
+      [ -n "$cache_path" ] || continue
+      if container_paths_overlap "$home_entry" "$cache_path"; then
+        overlaps_cache=1
+        break
+      fi
+    done <<CRABBOX_CACHE_PATHS
+$(env | sed -n 's/^CRABBOX_CACHE_VOLUME_PATH_[0-9][0-9]*=//p')
+CRABBOX_CACHE_PATHS
+    if [ "$overlaps_cache" = "0" ]; then
+      chown -R "$user" "$home_entry"
+    fi
+  done
 fi
 if [ "${CRABBOX_DOCKER_SOCKET:-0}" = "1" ] && [ -S /var/run/docker.sock ]; then
   socket_gid="$(stat -c '%g' /var/run/docker.sock 2>/dev/null || true)"
@@ -3535,7 +3570,7 @@ chown -R "$user" /var/cache/crabbox
 env | sed -n 's/^CRABBOX_CACHE_VOLUME_PATH_[0-9][0-9]*=//p' | while IFS= read -r cache_path; do
   [ -n "$cache_path" ] || continue
   mkdir -p "$cache_path"
-  chown -R "$user" "$cache_path"
+  chown "$user" "$cache_path"
 done
 if command -v sudo >/dev/null 2>&1; then
   printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$user" > /etc/sudoers.d/crabbox

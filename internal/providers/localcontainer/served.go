@@ -39,10 +39,14 @@ printf '%s\n' "$CRABBOX_SERVE_DEADLINE" > /run/crabbox-serve-deadline
 umask 022
 # Never inherit host keys from a configured or prepared image.
 rm -f /etc/ssh/ssh_host_*
-if [ ! -f /etc/ssh/ssh_host_ed25519_key ] && command -v ssh-keygen >/dev/null 2>&1; then
- ssh-keygen -A || exit 1
-fi
 `
+
+// Generate fresh per-lease SSH host keys only after bootstrap and toolchain
+// setup complete, right before sshd exec, so HostKey() never reports ready
+// while bootstrap is still running.
+const servedHostKeyGenerateScript = `if [ ! -f /etc/ssh/ssh_host_ed25519_key ] && command -v ssh-keygen >/dev/null 2>&1; then
+ ssh-keygen -A || exit 1
+fi`
 
 type ServedRuntime struct {
 	imageMu         sync.RWMutex
