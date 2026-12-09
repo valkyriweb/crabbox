@@ -3477,7 +3477,7 @@ def open_rel_dir(root_fd, parts):
         cur_fd = next_fd
     return cur_fd
 
-if home not in caches:
+if not any(home == c or home.startswith("/" if c == "/" else c + "/") for c in caches):
     try:
         root_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as exc:
@@ -3820,7 +3820,7 @@ def acquire_init_lock(dir_fd):
         os.close(lfd)
     return None
 
-if cache_root not in cache_set:
+if not any(cache_root == c or cache_root.startswith("/" if c == "/" else c + "/") for c in cache_set):
     try:
         cache_root_fd = os.open(cache_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as exc:

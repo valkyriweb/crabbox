@@ -555,4 +555,41 @@ fcntl.flock = _flock
 			t.Fatalf("symlinked roots must not traverse outside target:\n%s", string(b))
 		}
 	}
+
+	// Run 8: a named cache mounted above /var/cache/crabbox or home_dir skips both preliminary walks.
+	parentVol := filepath.Join(tmp, "parent-vol")
+	nestedHome := filepath.Join(parentVol, "home")
+	nestedVarCache := filepath.Join(parentVol, "crabbox")
+	if err := os.MkdirAll(nestedHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(nestedVarCache, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(parentVol, markerName), []byte(uidStr), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	parentVolHarness := strings.Join([]string{
+		"set -eu",
+		`user="crabbox"`,
+		`home_dir="` + nestedHome + `"`,
+		bootstrapScript[managedStart:managedEnd],
+		strings.ReplaceAll(bootstrapScript[cacheStart:cacheEnd], "/var/cache/crabbox", nestedVarCache),
+	}, "\n")
+	trace8Log := filepath.Join(tmp, "trace8.log")
+	cmd8 := exec.CommandContext(t.Context(), "/bin/sh", "-c", parentVolHarness)
+	cmd8.Env = []string{
+		"PATH=" + binDir + ":" + os.Getenv("PATH"),
+		"PYTHONPATH=" + pyHookDir,
+		"CRABBOX_TEST_TRACE_LOG=" + trace8Log,
+		"CRABBOX_TEST_TRACE_PATHS=parentVol=" + parentVol + "\nnestedHome=" + nestedHome + "\nnestedVarCache=" + nestedVarCache,
+		"CRABBOX_MANAGED_HOME=1",
+		"CRABBOX_CACHE_VOLUME_PATH_0=" + parentVol,
+	}
+	if out, err := cmd8.CombinedOutput(); err != nil {
+		t.Fatalf("parent-mounted cache harness failed: %v\n%s", err, out)
+	}
+	if b, err := os.ReadFile(trace8Log); err == nil && len(b) > 0 {
+		t.Fatalf("cache mounted above home_dir/cache_root must skip all walks; trace:\n%s", string(b))
+	}
 }
