@@ -3599,13 +3599,14 @@ chown "$user" "$login_profile"
 # and races against live concurrent leases; post-init root-owned writes inside an
 # already-initialized shared cache are intentionally not re-walked on later starts.
 python3 - "$(id -u "$user")" /var/cache/crabbox <<'PY'
-import errno, fcntl, os, re, secrets, stat, sys, time
+import errno, fcntl, os, re, secrets, stat, sys
 
 uid = int(sys.argv[1])
 cache_root = os.path.normpath(sys.argv[2])
 marker_uid = os.geteuid()
 marker_gid = os.getegid()
 marker_name = f".crabbox-cache-owned-{uid}"
+lock_name = f"{marker_name}.lock"
 caches = [
     os.path.normpath(v)
     for k, v in sorted(os.environ.items())
@@ -3644,7 +3645,10 @@ def walk_tree(root_fd, root_path, skip_set, skip_marker=False):
             os.fchown(cur_fd, uid, -1)
             with os.scandir(cur_fd) as it:
                 for entry in it:
-                    if skip_marker and not parts and (entry.name == marker_name or entry.name.startswith(marker_name + ".tmp.")):
+                    if skip_marker and not parts and (
+                        entry.name in (marker_name, lock_name)
+                        or entry.name.startswith((marker_name + ".tmp.", lock_name + ".tmp."))
+                    ):
                         continue
                     child_path = os.path.normpath(os.path.join(rel_path, entry.name))
                     if child_path in skip_set:
@@ -3671,6 +3675,7 @@ def walk_tree(root_fd, root_path, skip_set, skip_marker=False):
     return clean
 
 def marker_covers(dir_fd, current_excluded):
+    max_len = len(b"\x00".join(sorted(current_excluded)))
     try:
         mfd = os.open(marker_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     except OSError as exc:
@@ -3679,15 +3684,19 @@ def marker_covers(dir_fd, current_excluded):
         raise
     try:
         st = os.fstat(mfd)
-        if not (stat.S_ISREG(st.st_mode) and st.st_uid == marker_uid):
+        if not (stat.S_ISREG(st.st_mode) and st.st_uid == marker_uid and st.st_size <= max_len):
             return False
         chunks = []
-        while True:
-            buf = os.read(mfd, 4096)
+        remaining = max_len + 1
+        while remaining > 0:
+            buf = os.read(mfd, remaining)
             if not buf:
                 break
             chunks.append(buf)
+            remaining -= len(buf)
         data = b"".join(chunks)
+        if len(data) > max_len:
+            return False
         prev_excluded = set(data.split(b"\x00")) if data else set()
         return prev_excluded.issubset(current_excluded)
     finally:
@@ -3708,18 +3717,64 @@ def repair_nested_ancestors(root_fd, current_excluded):
             finally:
                 os.close(anc_fd)
 
-def acquire_init_lock(dir_fd, cache_path, current_excluded, timeout_s=60.0):
-    deadline = time.monotonic() + timeout_s
-    while True:
+def acquire_init_lock(dir_fd):
+    for _ in range(8):
+        lfd = None
         try:
-            fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return True
-        except BlockingIOError:
-            if marker_covers(dir_fd, current_excluded):
-                return False
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"timed out waiting for cache ownership lock on {cache_path}")
-            time.sleep(0.1)
+            lfd = os.open(lock_name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+            try:
+                os.fchown(lfd, marker_uid, marker_gid)
+                os.fchmod(lfd, 0o600)
+            except BaseException:
+                os.close(lfd)
+                raise
+        except FileExistsError:
+            try:
+                lfd = os.open(lock_name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+            except OSError as exc:
+                if exc.errno == errno.ENOENT:
+                    continue
+                if exc.errno not in (errno.ELOOP, errno.EMLINK, errno.EISDIR, errno.ENXIO, errno.EACCES):
+                    raise
+                lfd = None
+            if lfd is not None:
+                st = os.fstat(lfd)
+                if stat.S_ISREG(st.st_mode) and st.st_uid == marker_uid:
+                    os.fchmod(lfd, 0o600)
+                else:
+                    os.close(lfd)
+                    lfd = None
+            if lfd is None:
+                tmp_lock = f"{lock_name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+                tfd = os.open(tmp_lock, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+                try:
+                    os.fchown(tfd, marker_uid, marker_gid)
+                    os.fchmod(tfd, 0o600)
+                    os.replace(tmp_lock, lock_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                    lfd = tfd
+                except OSError:
+                    os.close(tfd)
+                    try:
+                        os.unlink(tmp_lock, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+                    return None
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_EX)
+        except OSError as exc:
+            os.close(lfd)
+            if exc.errno in (errno.EBADF, errno.EINVAL, errno.ENOLCK, errno.ENOSYS, errno.EOPNOTSUPP):
+                return None
+            raise
+        try:
+            cur = os.lstat(lock_name, dir_fd=dir_fd)
+            held = os.fstat(lfd)
+            if (cur.st_dev, cur.st_ino) == (held.st_dev, held.st_ino):
+                return lfd
+        except FileNotFoundError:
+            pass
+        os.close(lfd)
+    return None
 
 if cache_root not in cache_set:
     cache_root_fd = os.open(cache_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -3741,10 +3796,7 @@ for cache_path in caches:
         if marker_covers(dir_fd, current_excluded):
             repair_nested_ancestors(dir_fd, current_excluded)
             continue
-        locked = acquire_init_lock(dir_fd, cache_path, current_excluded)
-        if not locked:
-            repair_nested_ancestors(dir_fd, current_excluded)
-            continue
+        lock_fd = acquire_init_lock(dir_fd)
         try:
             if marker_covers(dir_fd, current_excluded):
                 repair_nested_ancestors(dir_fd, current_excluded)
@@ -3776,7 +3828,11 @@ for cache_path in caches:
                     except OSError:
                         pass
         finally:
-            fcntl.flock(dir_fd, fcntl.LOCK_UN)
+            if lock_fd is not None:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(lock_fd)
     finally:
         os.close(dir_fd)
 PY

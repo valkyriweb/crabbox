@@ -215,7 +215,7 @@ func TestBootstrapOwnershipSkipsLiveSharedCacheVolumes(t *testing.T) {
 	managedStart := strings.Index(bootstrapScript, `if [ "${CRABBOX_MANAGED_HOME:-0}" = "1" ]; then`)
 	managedEnd := strings.Index(bootstrapScript, `if [ "${CRABBOX_DOCKER_SOCKET:-0}" = "1" ] && [ -S /var/run/docker.sock ]; then`)
 	cacheStart := strings.Index(bootstrapScript, `python3 - "$(id -u "$user")" /var/cache/crabbox <<'PY'
-import errno, fcntl, os, re, secrets, stat, sys, time`)
+import errno, fcntl, os, re, secrets, stat, sys`)
 	cacheEnd := strings.Index(bootstrapScript, "if command -v sudo >/dev/null 2>&1; then")
 	if managedStart < 0 || managedEnd <= managedStart || cacheStart < 0 || cacheEnd <= cacheStart {
 		t.Fatalf("could not slice bootstrap ownership blocks: managed=%d..%d cache=%d..%d", managedStart, managedEnd, cacheStart, cacheEnd)
@@ -462,5 +462,35 @@ fcntl.flock = _flock
 		if strings.Contains(trace4, forbidden) {
 			t.Fatalf("run 4 must not lock or re-walk already-marked parent caches (%q); trace:\n%s", strings.TrimSpace(forbidden), trace4)
 		}
+	}
+	lockInfo, err := os.Lstat(filepath.Join(npmCache, markerName+".lock"))
+	if err != nil {
+		t.Fatalf("expected dedicated init lock file: %v", err)
+	}
+	if !lockInfo.Mode().IsRegular() || lockInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("init lock file must be a 0600 regular file, got %v", lockInfo.Mode())
+	}
+	if strings.Contains(trace1, "flock:npmCache\n") {
+		t.Fatalf("cache init must lock dedicated 0600 lock file, not cache directory:\n%s", trace1)
+	}
+
+	// Run 5: an oversized marker file is rejected by size bound and replaced cleanly.
+	if err := os.WriteFile(npmMarkerPath, []byte(strings.Repeat("x", 4096)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	trace5 := runHarness(
+		filepath.Join(tmp, "trace5.log"),
+		"CRABBOX_CACHE_VOLUME_PATH_0="+pnpmCache,
+		"CRABBOX_CACHE_VOLUME_PATH_1="+npmCache,
+	)
+	if !strings.Contains(trace5, "fchown:npmCache\n") {
+		t.Fatalf("run 5 must re-initialize cache when marker exceeds valid payload size:\n%s", trace5)
+	}
+	npmMarkerBytes, err = os.ReadFile(npmMarkerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(npmMarkerBytes) != 0 {
+		t.Fatalf("run 5 must replace oversized marker with valid empty marker, got %d bytes", len(npmMarkerBytes))
 	}
 }
