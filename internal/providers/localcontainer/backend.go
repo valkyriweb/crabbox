@@ -3625,7 +3625,7 @@ chown "$user" "$login_profile"
 # and races against live concurrent leases; post-init root-owned writes inside an
 # already-initialized shared cache are intentionally not re-walked on later starts.
 python3 - "$(id -u "$user")" /var/cache/crabbox <<'PY'
-import errno, fcntl, os, re, secrets, stat, sys
+import errno, fcntl, os, re, secrets, stat, sys, time
 
 uid = int(sys.argv[1])
 uid_bytes = str(uid).encode()
@@ -3635,6 +3635,7 @@ marker_uid = os.geteuid()
 marker_gid = os.getegid()
 marker_name = ".crabbox-cache-owned"
 lock_name = ".crabbox-cache-owned.lock"
+repair_name = ".crabbox-cache-owned.repair"
 caches = [
     os.path.normpath(v)
     for k, v in sorted(os.environ.items())
@@ -3684,8 +3685,8 @@ def walk_tree(root_fd, root_path, skip_set, skip_ids, skip_marker=False):
             with os.scandir(cur_fd) as it:
                 for entry in it:
                     if skip_marker and not parts and (
-                        entry.name in (marker_name, lock_name)
-                        or entry.name.startswith((marker_name + ".tmp.", lock_name + ".tmp."))
+                        entry.name in (marker_name, lock_name, repair_name)
+                        or entry.name.startswith(marker_name + ".tmp.")
                     ):
                         continue
                     child_path = os.path.normpath(os.path.join(rel_path, entry.name))
@@ -3777,23 +3778,75 @@ def write_marker(dir_fd, current_excluded):
         except OSError:
             pass
 
-def repair_nested_ancestors(root_fd, current_excluded):
+def repair_nested_ancestors(root_fd, cache_path, current_excluded, skip_set, skip_ids):
     for rel_bytes in current_excluded:
         parts = tuple(p for p in os.fsdecode(rel_bytes).split(os.sep) if p)
         for depth in range(1, len(parts)):
+            prefix_parts = parts[:depth]
+            anc_path = os.path.normpath(os.path.join(cache_path, *prefix_parts))
+            if anc_path in skip_set:
+                break
             try:
-                anc_fd = open_rel_dir(root_fd, parts[:depth])
+                anc_fd = open_rel_dir(root_fd, prefix_parts)
             except OSError as exc:
                 if exc.errno in transient_errnos:
                     break
                 raise
             try:
+                anc_st = os.fstat(anc_fd)
+                if (anc_st.st_dev, anc_st.st_ino) in skip_ids:
+                    break
                 os.fchown(anc_fd, uid, -1)
             finally:
                 os.close(anc_fd)
 
-def acquire_init_lock(dir_fd):
-    for _ in range(8):
+def is_valid_lock_stat(st):
+    return (
+        stat.S_ISREG(st.st_mode)
+        and st.st_uid == marker_uid
+        and stat.S_IMODE(st.st_mode) == 0o600
+        and st.st_nlink == 1
+    )
+
+def recover_invalid_lock(dir_fd):
+    try:
+        os.mkdir(repair_name, 0o700, dir_fd=dir_fd)
+    except FileExistsError:
+        try:
+            rst = os.lstat(repair_name, dir_fd=dir_fd)
+            if not (stat.S_ISDIR(rst.st_mode) and rst.st_uid == marker_uid and stat.S_IMODE(rst.st_mode) == 0o700):
+                try:
+                    os.unlink(repair_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+            elif time.time() - rst.st_mtime > 10:
+                try:
+                    os.rmdir(repair_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+        except FileNotFoundError:
+            pass
+        time.sleep(0.05)
+        return
+    try:
+        try:
+            st = os.lstat(lock_name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return
+        if is_valid_lock_stat(st):
+            return
+        try:
+            os.unlink(lock_name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return
+    finally:
+        try:
+            os.rmdir(repair_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+
+def acquire_init_lock(dir_fd, cache_path):
+    for _ in range(40):
         lfd = None
         try:
             lfd = os.open(lock_name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
@@ -3813,25 +3866,12 @@ def acquire_init_lock(dir_fd):
                     raise
                 lfd = None
             if lfd is not None:
-                st = os.fstat(lfd)
-                if not (stat.S_ISREG(st.st_mode) and st.st_uid == marker_uid and stat.S_IMODE(st.st_mode) == 0o600 and st.st_nlink == 1):
+                if not is_valid_lock_stat(os.fstat(lfd)):
                     os.close(lfd)
                     lfd = None
             if lfd is None:
-                tmp_lock = f"{lock_name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
-                tfd = os.open(tmp_lock, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
-                try:
-                    os.fchown(tfd, marker_uid, marker_gid)
-                    os.fchmod(tfd, 0o600)
-                    os.replace(tmp_lock, lock_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                    lfd = tfd
-                except OSError:
-                    os.close(tfd)
-                    try:
-                        os.unlink(tmp_lock, dir_fd=dir_fd)
-                    except OSError:
-                        pass
-                    return None
+                recover_invalid_lock(dir_fd)
+                continue
         try:
             fcntl.flock(lfd, fcntl.LOCK_EX)
         except OSError as exc:
@@ -3842,12 +3882,12 @@ def acquire_init_lock(dir_fd):
         try:
             cur = os.lstat(lock_name, dir_fd=dir_fd)
             held = os.fstat(lfd)
-            if (cur.st_dev, cur.st_ino) == (held.st_dev, held.st_ino):
+            if is_valid_lock_stat(cur) and (cur.st_dev, cur.st_ino) == (held.st_dev, held.st_ino):
                 return lfd
         except FileNotFoundError:
             pass
         os.close(lfd)
-    return None
+    raise RuntimeError(f"failed to acquire cache ownership lock for {cache_path}")
 
 def inside_cache(path):
     return any(path == c or path.startswith("/" if c == "/" else c + "/") for c in cache_set)
@@ -3892,24 +3932,26 @@ for cache_path in caches:
         dir_st = os.fstat(dir_fd)
         self_id = (dir_st.st_dev, dir_st.st_ino)
         cache_ids.add(self_id)
+        other_paths = cache_set - {cache_path, cache_real}
+        other_ids = cache_ids - {self_id}
         if marker_state(dir_fd, current_excluded) == "exact":
-            repair_nested_ancestors(dir_fd, current_excluded)
+            repair_nested_ancestors(dir_fd, cache_path, current_excluded, other_paths, other_ids)
             continue
-        lock_fd = acquire_init_lock(dir_fd)
+        lock_fd = acquire_init_lock(dir_fd, cache_path)
         try:
             state = marker_state(dir_fd, current_excluded)
             if state == "exact":
-                repair_nested_ancestors(dir_fd, current_excluded)
+                repair_nested_ancestors(dir_fd, cache_path, current_excluded, other_paths, other_ids)
                 continue
             if state == "update":
-                repair_nested_ancestors(dir_fd, current_excluded)
+                repair_nested_ancestors(dir_fd, cache_path, current_excluded, other_paths, other_ids)
                 write_marker(dir_fd, current_excluded)
                 continue
             try:
                 os.unlink(marker_name, dir_fd=dir_fd)
             except OSError:
                 pass
-            if walk_tree(dir_fd, cache_path, cache_set - {cache_path, cache_real}, cache_ids - {self_id}, skip_marker=True):
+            if walk_tree(dir_fd, cache_path, other_paths, other_ids, skip_marker=True):
                 write_marker(dir_fd, current_excluded)
         finally:
             if lock_fd is not None:

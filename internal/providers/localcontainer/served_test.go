@@ -215,7 +215,7 @@ func TestBootstrapOwnershipSkipsLiveSharedCacheVolumes(t *testing.T) {
 	managedStart := strings.Index(bootstrapScript, `if [ "${CRABBOX_MANAGED_HOME:-0}" = "1" ]; then`)
 	managedEnd := strings.Index(bootstrapScript, `if [ "${CRABBOX_DOCKER_SOCKET:-0}" = "1" ] && [ -S /var/run/docker.sock ]; then`)
 	cacheStart := strings.Index(bootstrapScript, `python3 - "$(id -u "$user")" /var/cache/crabbox <<'PY'
-import errno, fcntl, os, re, secrets, stat, sys`)
+import errno, fcntl, os, re, secrets, stat, sys, time`)
 	cacheEnd := strings.Index(bootstrapScript, "if command -v sudo >/dev/null 2>&1; then")
 	if managedStart < 0 || managedEnd <= managedStart || cacheStart < 0 || cacheEnd <= cacheStart {
 		t.Fatalf("could not slice bootstrap ownership blocks: managed=%d..%d cache=%d..%d", managedStart, managedEnd, cacheStart, cacheEnd)
