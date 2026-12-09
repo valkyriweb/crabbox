@@ -135,7 +135,7 @@ func TestServedBootstrapGeneratesHostKeyAfterBootstrapAndBeforeSSHD(t *testing.T
 	script := runner.args[len(runner.args)-1]
 	rmIdx := strings.Index(script, "rm -f /etc/ssh/ssh_host_*")
 	homeChownIdx := strings.Index(script, `if [ "${CRABBOX_MANAGED_HOME:-0}" = "1" ]; then`)
-	cacheChownIdx := strings.Index(script, `chown "$user" "$cache_path"`)
+	cacheChownIdx := strings.Index(script, `user_uid="$(id -u "$user")"`)
 	nodeIdx := strings.Index(script, servedNodeInstallScript)
 	keygenIdx := strings.Index(script, "ssh-keygen -A")
 	sshdIdx := strings.Index(script, `exec /usr/sbin/sshd -D -e -p "$ssh_port"`)
@@ -146,7 +146,7 @@ func TestServedBootstrapGeneratesHostKeyAfterBootstrapAndBeforeSSHD(t *testing.T
 		t.Fatalf("unexpected served bootstrap ordering: rm=%d home=%d cache=%d node=%d keygen=%d sshd=%d", rmIdx, homeChownIdx, cacheChownIdx, nodeIdx, keygenIdx, sshdIdx)
 	}
 	if strings.Contains(script, `chown -R "$user" "$home_dir"`) || strings.Contains(script, `chown -R "$user" "$cache_path"`) {
-		t.Fatal("served bootstrap must not recursively chown home_dir or shared cache volumes")
+		t.Fatal("served bootstrap must not unconditionally recursively chown home_dir or shared cache volumes")
 	}
 }
 
@@ -156,57 +156,68 @@ func TestBootstrapOwnershipSkipsLiveSharedCacheVolumes(t *testing.T) {
 	}
 	tmp := t.TempDir()
 	homeDir := filepath.Join(tmp, "home")
+	outsideDir := filepath.Join(tmp, "outside")
 	pnpmCache := filepath.Join(homeDir, ".local", "share", "pnpm", "store")
 	pnpmTmp := filepath.Join(pnpmCache, "v11", ".tmp")
+	localBin := filepath.Join(homeDir, ".local", "bin")
 	npmCache := filepath.Join(homeDir, ".npm")
 	if err := os.MkdirAll(pnpmTmp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(localBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localBin, "tool"), []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(npmCache, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideDir, "shared.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(homeDir, ".linked")); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(homeDir, ".bashrc"), []byte("# ok\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(homeDir, "work"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(homeDir, "work", "file.txt"), []byte("ok\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(pnpmTmp, "nested-item"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	// Extract the exact container_paths_overlap + managed-home + cache-volume ownership snippets from bootstrapScript.
-	overlapStart := strings.Index(bootstrapScript, "container_paths_overlap() {")
-	overlapEnd := strings.Index(bootstrapScript, "check_host_volume_path() {")
+	// Extract the exact managed-home and cache-volume ownership snippets from bootstrapScript.
 	managedStart := strings.Index(bootstrapScript, `if [ "${CRABBOX_MANAGED_HOME:-0}" = "1" ]; then`)
 	managedEnd := strings.Index(bootstrapScript, `if [ "${CRABBOX_DOCKER_SOCKET:-0}" = "1" ] && [ -S /var/run/docker.sock ]; then`)
-	cacheStart := strings.Index(bootstrapScript, `env | sed -n 's/^CRABBOX_CACHE_VOLUME_PATH_[0-9][0-9]*=//p' | while IFS= read -r cache_path; do
-  [ -n "$cache_path" ] || continue
-  mkdir -p "$cache_path"`)
+	cacheStart := strings.Index(bootstrapScript, `user_uid="$(id -u "$user")"`)
 	cacheEnd := strings.Index(bootstrapScript, "if command -v sudo >/dev/null 2>&1; then")
-	if overlapStart < 0 || overlapEnd <= overlapStart || managedStart < 0 || managedEnd <= managedStart || cacheStart < 0 || cacheEnd <= cacheStart {
-		t.Fatalf("could not slice bootstrap ownership blocks: overlap=%d..%d managed=%d..%d cache=%d..%d", overlapStart, overlapEnd, managedStart, managedEnd, cacheStart, cacheEnd)
+	if managedStart < 0 || managedEnd <= managedStart || cacheStart < 0 || cacheEnd <= cacheStart {
+		t.Fatalf("could not slice bootstrap ownership blocks: managed=%d..%d cache=%d..%d", managedStart, managedEnd, cacheStart, cacheEnd)
 	}
 
-	// Replace chown with a recording shim so we verify every touched target without needing root.
+	// Shim chown, id, and stat: simulate user UID 1000, pnpmCache already owned by 1000 (live shared volume),
+	// and npmCache owned by 0 (freshly populated/image-seeded volume needing first-use init).
 	logFile := filepath.Join(tmp, "chown.log")
 	binDir := filepath.Join(tmp, "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	shim := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + "'" + logFile + "'\n"
-	if err := os.WriteFile(filepath.Join(binDir, "chown"), []byte(shim), 0o755); err != nil {
-		t.Fatal(err)
+	chownShim := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + logFile + "'\n"
+	idShim := "#!/bin/sh\necho 1000\n"
+	statShim := "#!/bin/sh\nfor a in \"$@\"; do target=\"$a\"; done\nif [ \"$target\" = '" + npmCache + "' ]; then echo 0; else echo 1000; fi\n"
+	for name, body := range map[string]string{"chown": chownShim, "id": idShim, "stat": statShim} {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	harness := strings.Join([]string{
 		"set -eu",
 		`user="crabbox"`,
 		`home_dir="` + homeDir + `"`,
-		bootstrapScript[overlapStart:overlapEnd],
 		bootstrapScript[managedStart:managedEnd],
 		bootstrapScript[cacheStart:cacheEnd],
 	}, "\n")
@@ -228,22 +239,26 @@ func TestBootstrapOwnershipSkipsLiveSharedCacheVolumes(t *testing.T) {
 	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
 	joined := strings.Join(lines, "\n")
 	for _, want := range []string{
-		"crabbox " + homeDir,
-		"crabbox " + filepath.Join(homeDir, ".local"),
-		"crabbox " + filepath.Join(homeDir, ".local", "share"),
-		"crabbox " + filepath.Join(homeDir, ".local", "share", "pnpm"),
-		"crabbox " + pnpmCache,
-		"crabbox " + npmCache,
-		"-R crabbox " + filepath.Join(homeDir, ".bashrc"),
-		"-R crabbox " + filepath.Join(homeDir, "work"),
+		"-h crabbox " + homeDir,
+		"-h crabbox " + filepath.Join(homeDir, ".local"),
+		"-h crabbox " + localBin,
+		"-h crabbox " + filepath.Join(localBin, "tool"),
+		"-h crabbox " + filepath.Join(homeDir, ".local", "share"),
+		"-h crabbox " + filepath.Join(homeDir, ".local", "share", "pnpm"),
+		"-h crabbox " + filepath.Join(homeDir, ".bashrc"),
+		"-h crabbox " + filepath.Join(homeDir, ".linked"),
+		"-hR crabbox " + npmCache,
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("missing expected chown invocation %q in:\n%s", want, joined)
 		}
 	}
 	for _, line := range lines {
-		if strings.HasPrefix(line, "-R ") && (strings.Contains(line, ".local") || strings.Contains(line, ".npm") || strings.Contains(line, "pnpm")) {
-			t.Errorf("forbidden recursive chown on cache volume or ancestor: %q", line)
+		if strings.Contains(line, pnpmCache) {
+			t.Errorf("already-owned live shared cache volume must not be chowned: %q", line)
+		}
+		if strings.Contains(line, outsideDir) || strings.Contains(line, "shared.txt") {
+			t.Errorf("symlinked directory target outside home must not be touched: %q", line)
 		}
 	}
 }

@@ -3450,43 +3450,45 @@ if [ -z "$home_dir" ]; then
   home_dir="/home/$user"
 fi
 # Named cache mounts can create the home and intermediate parent directories
-# before useradd runs. Own those directories without recursing into mounted
-# cache volumes, which may be multi-GB and concurrently mutated by sibling leases.
+# before useradd runs. Repair ownership inside the managed home (including
+# non-cache siblings under cache ancestors) without following symlinks or
+# recursing into mounted shared cache volumes.
 if [ "${CRABBOX_MANAGED_HOME:-0}" = "1" ]; then
   home_clean="${home_dir%/}"
   [ -n "$home_clean" ] || home_clean=/
-  chown "$user" "$home_clean"
-  env | sed -n 's/^CRABBOX_CACHE_VOLUME_PATH_[0-9][0-9]*=//p' | while IFS= read -r cache_path; do
-    [ -n "$cache_path" ] || continue
-    p="${cache_path%/}"
-    while [ -n "$p" ] && [ "$p" != "/" ] && [ "$p" != "$home_clean" ]; do
-      case "$p" in
-        "$home_clean"/*)
-          [ ! -e "$p" ] || chown "$user" "$p"
-          p="${p%/*}"
-          ;;
-        *)
-          break
-          ;;
-      esac
-    done
-  done
-  for home_entry in "$home_clean"/* "$home_clean"/.[!.]* "$home_clean"/..?*; do
-    [ -e "$home_entry" ] || [ -L "$home_entry" ] || continue
-    overlaps_cache=0
-    while IFS= read -r cache_path; do
-      [ -n "$cache_path" ] || continue
-      if container_paths_overlap "$home_entry" "$cache_path"; then
-        overlaps_cache=1
-        break
-      fi
+  is_cache_mount() {
+    target_clean="${1%/}"
+    [ -n "$target_clean" ] || target_clean=/
+    while IFS= read -r cp; do
+      [ -n "$cp" ] || continue
+      cp_clean="${cp%/}"
+      [ -n "$cp_clean" ] || cp_clean=/
+      [ "$target_clean" = "$cp_clean" ] && return 0
     done <<CRABBOX_CACHE_PATHS
 $(env | sed -n 's/^CRABBOX_CACHE_VOLUME_PATH_[0-9][0-9]*=//p')
 CRABBOX_CACHE_PATHS
-    if [ "$overlaps_cache" = "0" ]; then
-      chown -R "$user" "$home_entry"
+    return 1
+  }
+  chown_home_skip_caches() {
+    dir="$1"
+    if is_cache_mount "$dir"; then
+      return 0
     fi
-  done
+    chown -h "$user" "$dir"
+    [ ! -L "$dir" ] && [ -d "$dir" ] || return 0
+    for entry in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+      [ -e "$entry" ] || [ -L "$entry" ] || continue
+      if is_cache_mount "$entry"; then
+        continue
+      fi
+      if [ -L "$entry" ] || [ ! -d "$entry" ]; then
+        chown -h "$user" "$entry"
+      else
+        ( chown_home_skip_caches "$entry" )
+      fi
+    done
+  }
+  chown_home_skip_caches "$home_clean"
 fi
 if [ "${CRABBOX_DOCKER_SOCKET:-0}" = "1" ] && [ -S /var/run/docker.sock ]; then
   socket_gid="$(stat -c '%g' /var/run/docker.sock 2>/dev/null || true)"
@@ -3567,10 +3569,13 @@ path.write_bytes(data + block)
 PY
 chown "$user" "$login_profile"
 chown -R "$user" /var/cache/crabbox
+user_uid="$(id -u "$user")"
 env | sed -n 's/^CRABBOX_CACHE_VOLUME_PATH_[0-9][0-9]*=//p' | while IFS= read -r cache_path; do
   [ -n "$cache_path" ] || continue
   mkdir -p "$cache_path"
-  chown "$user" "$cache_path"
+  if [ ! -L "$cache_path" ] && [ "$(stat -c '%u' "$cache_path" 2>/dev/null || stat -f '%u' "$cache_path" 2>/dev/null || true)" != "$user_uid" ]; then
+    chown -hR "$user" "$cache_path" 2>/dev/null || chown -h "$user" "$cache_path"
+  fi
 done
 if command -v sudo >/dev/null 2>&1; then
   printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$user" > /etc/sudoers.d/crabbox
