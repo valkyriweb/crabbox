@@ -3451,11 +3451,11 @@ if [ -z "$home_dir" ]; then
 fi
 # Named cache mounts can create the home and intermediate parent directories
 # before useradd runs. Repair ownership inside the managed home (including
-# non-cache siblings under cache ancestors) in one process without following
-# symlinks or descending into mounted shared cache volumes.
+# non-cache siblings under cache ancestors) in one process with bounded open
+# descriptors, without following symlinks or descending into mounted caches.
 if [ "${CRABBOX_MANAGED_HOME:-0}" = "1" ]; then
   python3 - "$home_dir" "$(id -u "$user")" <<'PY'
-import os, re, stat, sys
+import errno, os, re, stat, sys
 
 home = os.path.normpath(sys.argv[1])
 uid = int(sys.argv[2])
@@ -3465,38 +3465,52 @@ caches = {
     if re.fullmatch(r"CRABBOX_CACHE_VOLUME_PATH_[0-9]+", k) and v
 }
 
-def walk_dir(dir_fd, rel_path):
-    if rel_path in caches:
-        return
-    os.fchown(dir_fd, uid, -1)
-    with os.scandir(dir_fd) as it:
-        for entry in it:
-            child_path = os.path.normpath(os.path.join(rel_path, entry.name))
-            if child_path in caches:
-                continue
-            try:
-                st = os.lstat(entry.name, dir_fd=dir_fd)
-            except FileNotFoundError:
-                continue
-            if stat.S_ISDIR(st.st_mode):
-                try:
-                    child_fd = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
-                except OSError:
-                    continue
-                try:
-                    walk_dir(child_fd, child_path)
-                finally:
-                    os.close(child_fd)
-            else:
-                try:
-                    os.chown(entry.name, uid, -1, dir_fd=dir_fd, follow_symlinks=False)
-                except FileNotFoundError:
-                    continue
+def open_rel_dir(root_fd, parts):
+    cur_fd = os.dup(root_fd)
+    for part in parts:
+        try:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+        except OSError:
+            os.close(cur_fd)
+            raise
+        os.close(cur_fd)
+        cur_fd = next_fd
+    return cur_fd
 
 if home not in caches:
     root_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        walk_dir(root_fd, home)
+        stack = [((), home)]
+        while stack:
+            parts, rel_path = stack.pop()
+            if rel_path in caches:
+                continue
+            try:
+                cur_fd = open_rel_dir(root_fd, parts)
+            except OSError as exc:
+                if parts and exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                    continue
+                raise
+            try:
+                os.fchown(cur_fd, uid, -1)
+                with os.scandir(cur_fd) as it:
+                    for entry in it:
+                        child_path = os.path.normpath(os.path.join(rel_path, entry.name))
+                        if child_path in caches:
+                            continue
+                        try:
+                            st = os.lstat(entry.name, dir_fd=cur_fd)
+                        except FileNotFoundError:
+                            continue
+                        if stat.S_ISDIR(st.st_mode):
+                            stack.append((parts + (entry.name,), child_path))
+                        else:
+                            try:
+                                os.chown(entry.name, uid, -1, dir_fd=cur_fd, follow_symlinks=False)
+                            except FileNotFoundError:
+                                continue
+            finally:
+                os.close(cur_fd)
     finally:
         os.close(root_fd)
 PY
@@ -3581,7 +3595,7 @@ PY
 chown "$user" "$login_profile"
 chown -R "$user" /var/cache/crabbox
 python3 - "$(id -u "$user")" <<'PY'
-import fcntl, os, re, secrets, stat, sys
+import errno, fcntl, os, re, secrets, stat, sys
 
 uid = int(sys.argv[1])
 marker_uid = os.geteuid()
@@ -3592,49 +3606,69 @@ caches = [
     for k, v in sorted(os.environ.items())
     if re.fullmatch(r"CRABBOX_CACHE_VOLUME_PATH_[0-9]+", k) and v
 ]
+cache_set = set(caches)
+transient_errnos = (errno.ENOENT, errno.ENOTDIR, errno.ELOOP)
 
-def init_tree(dir_fd):
-    ok = True
-    try:
-        os.fchown(dir_fd, uid, -1)
-    except OSError:
-        ok = False
-    try:
-        entries = list(os.scandir(dir_fd))
-    except OSError:
-        return False
-    for entry in entries:
-        if entry.name == marker_name or entry.name.startswith(marker_name + ".tmp."):
+def open_rel_dir(root_fd, parts):
+    cur_fd = os.dup(root_fd)
+    for part in parts:
+        try:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+        except OSError:
+            os.close(cur_fd)
+            raise
+        os.close(cur_fd)
+        cur_fd = next_fd
+    return cur_fd
+
+def init_tree(root_fd, cache_path):
+    other_caches = cache_set - {cache_path}
+    clean = True
+    stack = [((), cache_path)]
+    while stack:
+        parts, rel_path = stack.pop()
+        if rel_path in other_caches:
             continue
         try:
-            st = os.lstat(entry.name, dir_fd=dir_fd)
-        except OSError:
-            ok = False
-            continue
-        if stat.S_ISDIR(st.st_mode):
-            try:
-                child_fd = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
-            except OSError:
-                ok = False
+            cur_fd = open_rel_dir(root_fd, parts)
+        except OSError as exc:
+            if parts and exc.errno in transient_errnos:
+                clean = False
                 continue
-            try:
-                if not init_tree(child_fd):
-                    ok = False
-            finally:
-                os.close(child_fd)
-        else:
-            try:
-                os.chown(entry.name, uid, -1, dir_fd=dir_fd, follow_symlinks=False)
-            except OSError:
-                ok = False
-    return ok
+            raise
+        try:
+            os.fchown(cur_fd, uid, -1)
+            with os.scandir(cur_fd) as it:
+                for entry in it:
+                    if not parts and (entry.name == marker_name or entry.name.startswith(marker_name + ".tmp.")):
+                        continue
+                    child_path = os.path.normpath(os.path.join(rel_path, entry.name))
+                    if child_path in other_caches:
+                        continue
+                    try:
+                        st = os.lstat(entry.name, dir_fd=cur_fd)
+                    except OSError as exc:
+                        if exc.errno in transient_errnos:
+                            clean = False
+                            continue
+                        raise
+                    if stat.S_ISDIR(st.st_mode):
+                        stack.append((parts + (entry.name,), child_path))
+                    else:
+                        try:
+                            os.chown(entry.name, uid, -1, dir_fd=cur_fd, follow_symlinks=False)
+                        except OSError as exc:
+                            if exc.errno in transient_errnos:
+                                clean = False
+                                continue
+                            raise
+        finally:
+            os.close(cur_fd)
+    return clean
 
 for cache_path in caches:
     os.makedirs(cache_path, exist_ok=True)
-    try:
-        dir_fd = os.open(cache_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except OSError:
-        continue
+    dir_fd = os.open(cache_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(dir_fd, fcntl.LOCK_EX)
         try:
@@ -3643,22 +3677,19 @@ for cache_path in caches:
                 continue
         except FileNotFoundError:
             pass
-        if init_tree(dir_fd):
+        if init_tree(dir_fd, cache_path):
             tmp_name = f"{marker_name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
-            try:
-                fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dir_fd)
-            except OSError:
-                continue
+            fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dir_fd)
             try:
                 os.fchown(fd, marker_uid, marker_gid)
                 os.fchmod(fd, 0o644)
-            except OSError:
+            except BaseException:
                 os.close(fd)
                 try:
                     os.unlink(tmp_name, dir_fd=dir_fd)
                 except OSError:
                     pass
-                continue
+                raise
             os.close(fd)
             try:
                 os.replace(tmp_name, marker_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)

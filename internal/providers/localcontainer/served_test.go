@@ -164,6 +164,7 @@ func TestBootstrapOwnershipSkipsLiveSharedCacheVolumes(t *testing.T) {
 	pnpmTmp := filepath.Join(pnpmCache, "v11", ".tmp")
 	localBin := filepath.Join(homeDir, ".local", "bin")
 	npmCache := filepath.Join(homeDir, ".npm")
+	nestedCache := filepath.Join(npmCache, "nested-cache")
 	if err := os.MkdirAll(pnpmTmp, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +174,7 @@ func TestBootstrapOwnershipSkipsLiveSharedCacheVolumes(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(localBin, "tool"), []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(npmCache, 0o755); err != nil {
+	if err := os.MkdirAll(nestedCache, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
@@ -197,7 +198,7 @@ func TestBootstrapOwnershipSkipsLiveSharedCacheVolumes(t *testing.T) {
 	managedStart := strings.Index(bootstrapScript, `if [ "${CRABBOX_MANAGED_HOME:-0}" = "1" ]; then`)
 	managedEnd := strings.Index(bootstrapScript, `if [ "${CRABBOX_DOCKER_SOCKET:-0}" = "1" ] && [ -S /var/run/docker.sock ]; then`)
 	cacheStart := strings.Index(bootstrapScript, `python3 - "$(id -u "$user")" <<'PY'
-import fcntl, os, re, secrets, stat, sys`)
+import errno, fcntl, os, re, secrets, stat, sys`)
 	cacheEnd := strings.Index(bootstrapScript, "if command -v sudo >/dev/null 2>&1; then")
 	if managedStart < 0 || managedEnd <= managedStart || cacheStart < 0 || cacheEnd <= cacheStart {
 		t.Fatalf("could not slice bootstrap ownership blocks: managed=%d..%d cache=%d..%d", managedStart, managedEnd, cacheStart, cacheEnd)
@@ -243,6 +244,7 @@ import fcntl, os, re, secrets, stat, sys`)
 		"CRABBOX_MANAGED_HOME=1",
 		"CRABBOX_CACHE_VOLUME_PATH_0=" + pnpmCache,
 		"CRABBOX_CACHE_VOLUME_PATH_1=" + npmCache,
+		"CRABBOX_CACHE_VOLUME_PATH_2=" + nestedCache,
 	}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("ownership harness failed: %v\n%s", err, out)
@@ -270,5 +272,12 @@ import fcntl, os, re, secrets, stat, sys`)
 	}
 	if victimInfo.Mode().Perm() != 0o600 {
 		t.Fatalf("outside symlink target permissions changed: got %o want 600", victimInfo.Mode().Perm())
+	}
+	nestedMarkerInfo, err := os.Lstat(filepath.Join(nestedCache, markerName))
+	if err != nil {
+		t.Fatalf("expected nested cache marker: %v", err)
+	}
+	if !nestedMarkerInfo.Mode().IsRegular() {
+		t.Fatalf("nested cache marker must be a regular file, got mode %v", nestedMarkerInfo.Mode())
 	}
 }
