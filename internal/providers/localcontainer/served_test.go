@@ -193,6 +193,10 @@ func TestBootstrapOwnershipSkipsLiveSharedCacheVolumes(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(pnpmTmp, "nested-item"), []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	nestedFile := filepath.Join(nestedCache, "hidden.txt")
+	if err := os.WriteFile(nestedFile, []byte("nested"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	// Extract the exact managed-home and cache-volume ownership blocks from bootstrapScript.
 	managedStart := strings.Index(bootstrapScript, `if [ "${CRABBOX_MANAGED_HOME:-0}" = "1" ]; then`)
@@ -204,7 +208,7 @@ import errno, fcntl, os, re, secrets, stat, sys`)
 		t.Fatalf("could not slice bootstrap ownership blocks: managed=%d..%d cache=%d..%d", managedStart, managedEnd, cacheStart, cacheEnd)
 	}
 
-	// Pre-populate a valid marker in pnpmCache (already initialized live shared volume),
+	// Pre-populate valid markers in pnpmCache and nestedCache (already initialized shared volumes),
 	// and plant an attacker symlink at npmCache's marker pointing to victimPath outside the cache.
 	uidStr := strings.TrimSpace(func() string {
 		out, err := exec.Command("id", "-u").Output()
@@ -215,6 +219,9 @@ import errno, fcntl, os, re, secrets, stat, sys`)
 	}())
 	markerName := ".crabbox-cache-owned-" + uidStr
 	if err := os.WriteFile(filepath.Join(pnpmCache, markerName), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nestedCache, markerName), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(victimPath, filepath.Join(npmCache, markerName)); err != nil {
@@ -230,6 +237,64 @@ import errno, fcntl, os, re, secrets, stat, sys`)
 		t.Fatal(err)
 	}
 
+	// Instrument Python's os.fchown/os.chown/os.scandir via sitecustomize.py so tests verify exact
+	// traversal and chown calls by inode even when running as root.
+	pyHookDir := filepath.Join(tmp, "pyhook")
+	if err := os.MkdirAll(pyHookDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	siteCustomize := `import os
+_log_path = os.environ.get("CRABBOX_TEST_TRACE_LOG")
+_tracked = {}
+for _line in os.environ.get("CRABBOX_TEST_TRACE_PATHS", "").splitlines():
+    if "=" in _line:
+        _label, _path = _line.split("=", 1)
+        try:
+            _st = os.lstat(_path)
+            _tracked[(_st.st_dev, _st.st_ino)] = _label
+        except OSError:
+            pass
+def _record(op, st):
+    if not _log_path or st is None:
+        return
+    label = _tracked.get((st.st_dev, st.st_ino))
+    if label:
+        with open(_log_path, "a", encoding="utf-8") as fh:
+            fh.write(f"{op}:{label}\n")
+_orig_fchown = os.fchown
+_orig_chown = os.chown
+_orig_scandir = os.scandir
+def _fchown(fd, uid, gid):
+    _record("fchown", os.fstat(fd))
+    return _orig_fchown(fd, uid, gid)
+def _chown(path, uid, gid, *, dir_fd=None, follow_symlinks=True):
+    _record("chown", os.stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks))
+    return _orig_chown(path, uid, gid, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+def _scandir(path="."):
+    _record("scandir", os.fstat(path) if isinstance(path, int) else os.lstat(path))
+    return _orig_scandir(path)
+os.fchown = _fchown
+os.chown = _chown
+os.scandir = _scandir
+`
+	if err := os.WriteFile(filepath.Join(pyHookDir, "sitecustomize.py"), []byte(siteCustomize), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tracePaths := strings.Join([]string{
+		"pnpmCache=" + pnpmCache,
+		"pnpmTmp=" + pnpmTmp,
+		"pnpmNestedItem=" + filepath.Join(pnpmTmp, "nested-item"),
+		"localBin=" + localBin,
+		"localBinTool=" + filepath.Join(localBin, "tool"),
+		"bashrc=" + filepath.Join(homeDir, ".bashrc"),
+		"outsideDir=" + outsideDir,
+		"victimPath=" + victimPath,
+		"npmCache=" + npmCache,
+		"nestedCache=" + nestedCache,
+		"nestedFile=" + nestedFile,
+	}, "\n")
+
 	harness := strings.Join([]string{
 		"set -eu",
 		`user="crabbox"`,
@@ -238,26 +303,62 @@ import errno, fcntl, os, re, secrets, stat, sys`)
 		bootstrapScript[cacheStart:cacheEnd],
 	}, "\n")
 
-	cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", harness)
-	cmd.Env = []string{
-		"PATH=" + binDir + ":" + os.Getenv("PATH"),
-		"CRABBOX_MANAGED_HOME=1",
-		"CRABBOX_CACHE_VOLUME_PATH_0=" + pnpmCache,
-		"CRABBOX_CACHE_VOLUME_PATH_1=" + npmCache,
-		"CRABBOX_CACHE_VOLUME_PATH_2=" + nestedCache,
+	runHarness := func(traceLog string, cacheEnv ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", harness)
+		env := []string{
+			"PATH=" + binDir + ":" + os.Getenv("PATH"),
+			"PYTHONPATH=" + pyHookDir,
+			"CRABBOX_TEST_TRACE_LOG=" + traceLog,
+			"CRABBOX_TEST_TRACE_PATHS=" + tracePaths,
+			"CRABBOX_MANAGED_HOME=1",
+		}
+		env = append(env, cacheEnv...)
+		cmd.Env = env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("ownership harness failed: %v\n%s", err, out)
+		}
+		b, err := os.ReadFile(traceLog)
+		if err != nil {
+			t.Fatalf("read trace log: %v", err)
+		}
+		return string(b)
 	}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("ownership harness failed: %v\n%s", err, out)
+
+	// Run 1: pnpmCache and nestedCache are pre-marked; npmCache has a hostile symlink marker.
+	trace1 := runHarness(
+		filepath.Join(tmp, "trace1.log"),
+		"CRABBOX_CACHE_VOLUME_PATH_0="+pnpmCache,
+		"CRABBOX_CACHE_VOLUME_PATH_1="+npmCache,
+		"CRABBOX_CACHE_VOLUME_PATH_2="+nestedCache,
+	)
+	for _, want := range []string{"fchown:localBin\n", "chown:localBinTool\n", "chown:bashrc\n", "fchown:npmCache\n", "scandir:npmCache\n"} {
+		if !strings.Contains(trace1, want) {
+			t.Fatalf("run 1 missing expected operation %q in trace:\n%s", strings.TrimSpace(want), trace1)
+		}
+	}
+	for _, forbidden := range []string{":pnpmCache\n", ":pnpmTmp\n", ":pnpmNestedItem\n", ":outsideDir\n", ":victimPath\n", ":nestedCache\n", ":nestedFile\n"} {
+		if strings.Contains(trace1, forbidden) {
+			t.Fatalf("run 1 must not traverse or chown %q; trace:\n%s", strings.TrimSpace(forbidden), trace1)
+		}
 	}
 
 	// Verify attacker symlink at npmCache marker was atomically replaced with a regular file
-	// and outside victimPath was NOT truncated or modified.
-	npmMarkerInfo, err := os.Lstat(filepath.Join(npmCache, markerName))
+	// recording the excluded nested cache, and outside victimPath was NOT truncated or modified.
+	npmMarkerPath := filepath.Join(npmCache, markerName)
+	npmMarkerInfo, err := os.Lstat(npmMarkerPath)
 	if err != nil {
 		t.Fatalf("expected npm cache marker: %v", err)
 	}
 	if !npmMarkerInfo.Mode().IsRegular() {
 		t.Fatalf("npm cache marker must be a regular file after replacing symlink, got mode %v", npmMarkerInfo.Mode())
+	}
+	npmMarkerBytes, err := os.ReadFile(npmMarkerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(npmMarkerBytes) != "nested-cache" {
+		t.Fatalf("npm cache marker recorded excluded paths %q, want %q", string(npmMarkerBytes), "nested-cache")
 	}
 	victimBytes, err := os.ReadFile(victimPath)
 	if err != nil {
@@ -273,11 +374,41 @@ import errno, fcntl, os, re, secrets, stat, sys`)
 	if victimInfo.Mode().Perm() != 0o600 {
 		t.Fatalf("outside symlink target permissions changed: got %o want 600", victimInfo.Mode().Perm())
 	}
-	nestedMarkerInfo, err := os.Lstat(filepath.Join(nestedCache, markerName))
-	if err != nil {
-		t.Fatalf("expected nested cache marker: %v", err)
+
+	// Run 2: nestedCache mount is removed. npmCache's marker excluded nested-cache, so npmCache
+	// must re-walk to repair the newly visible subtree and update its marker to full coverage.
+	trace2 := runHarness(
+		filepath.Join(tmp, "trace2.log"),
+		"CRABBOX_CACHE_VOLUME_PATH_0="+pnpmCache,
+		"CRABBOX_CACHE_VOLUME_PATH_1="+npmCache,
+	)
+	for _, want := range []string{"fchown:npmCache\n", "fchown:nestedCache\n", "chown:nestedFile\n"} {
+		if !strings.Contains(trace2, want) {
+			t.Fatalf("run 2 missing expected re-walk operation %q in trace:\n%s", strings.TrimSpace(want), trace2)
+		}
 	}
-	if !nestedMarkerInfo.Mode().IsRegular() {
-		t.Fatalf("nested cache marker must be a regular file, got mode %v", nestedMarkerInfo.Mode())
+	for _, forbidden := range []string{":pnpmCache\n", ":pnpmTmp\n", ":pnpmNestedItem\n", ":outsideDir\n", ":victimPath\n"} {
+		if strings.Contains(trace2, forbidden) {
+			t.Fatalf("run 2 must not traverse or chown %q; trace:\n%s", strings.TrimSpace(forbidden), trace2)
+		}
+	}
+	npmMarkerBytes, err = os.ReadFile(npmMarkerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(npmMarkerBytes) != 0 {
+		t.Fatalf("npm cache marker after full walk should be empty, got %q", string(npmMarkerBytes))
+	}
+
+	// Run 3: both pnpmCache and npmCache now have full-coverage markers; neither is traversed.
+	trace3 := runHarness(
+		filepath.Join(tmp, "trace3.log"),
+		"CRABBOX_CACHE_VOLUME_PATH_0="+pnpmCache,
+		"CRABBOX_CACHE_VOLUME_PATH_1="+npmCache,
+	)
+	for _, forbidden := range []string{":pnpmCache\n", ":pnpmTmp\n", ":pnpmNestedItem\n", ":npmCache\n", ":nestedCache\n", ":nestedFile\n"} {
+		if strings.Contains(trace3, forbidden) {
+			t.Fatalf("run 3 must skip initialized caches (%q); trace:\n%s", strings.TrimSpace(forbidden), trace3)
+		}
 	}
 }

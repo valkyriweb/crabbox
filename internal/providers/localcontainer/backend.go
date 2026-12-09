@@ -3666,23 +3666,53 @@ def init_tree(root_fd, cache_path):
             os.close(cur_fd)
     return clean
 
+def marker_covers(dir_fd, current_excluded):
+    try:
+        mfd = os.open(marker_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ELOOP, errno.EMLINK, errno.EISDIR, errno.ENXIO):
+            return False
+        raise
+    try:
+        st = os.fstat(mfd)
+        if not (stat.S_ISREG(st.st_mode) and st.st_uid == marker_uid):
+            return False
+        chunks = []
+        while True:
+            buf = os.read(mfd, 4096)
+            if not buf:
+                break
+            chunks.append(buf)
+        data = b"".join(chunks)
+        prev_excluded = set(data.split(b"\x00")) if data else set()
+        return prev_excluded.issubset(current_excluded)
+    finally:
+        os.close(mfd)
+
 for cache_path in caches:
     os.makedirs(cache_path, exist_ok=True)
+    prefix = "/" if cache_path == "/" else cache_path + "/"
+    current_excluded = {
+        os.fsencode(os.path.relpath(p, cache_path))
+        for p in cache_set
+        if p != cache_path and p.startswith(prefix)
+    }
     dir_fd = os.open(cache_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(dir_fd, fcntl.LOCK_EX)
-        try:
-            st = os.lstat(marker_name, dir_fd=dir_fd)
-            if stat.S_ISREG(st.st_mode) and st.st_uid == marker_uid:
-                continue
-        except FileNotFoundError:
-            pass
+        if marker_covers(dir_fd, current_excluded):
+            continue
         if init_tree(dir_fd, cache_path):
             tmp_name = f"{marker_name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
             fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dir_fd)
             try:
                 os.fchown(fd, marker_uid, marker_gid)
                 os.fchmod(fd, 0o644)
+                payload = b"\x00".join(sorted(current_excluded))
+                view = memoryview(payload)
+                while view:
+                    written = os.write(fd, view)
+                    view = view[written:]
             except BaseException:
                 os.close(fd)
                 try:
