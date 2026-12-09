@@ -135,7 +135,7 @@ func TestServedBootstrapGeneratesHostKeyAfterBootstrapAndBeforeSSHD(t *testing.T
 	script := runner.args[len(runner.args)-1]
 	rmIdx := strings.Index(script, "rm -f /etc/ssh/ssh_host_*")
 	homeChownIdx := strings.Index(script, `if [ "${CRABBOX_MANAGED_HOME:-0}" = "1" ]; then`)
-	cacheChownIdx := strings.Index(script, `marker_name = f".crabbox-cache-owned-{uid}"`)
+	cacheChownIdx := strings.Index(script, `marker_name = ".crabbox-cache-owned"`)
 	nodeIdx := strings.Index(script, servedNodeInstallScript)
 	keygenIdx := strings.Index(script, "ssh-keygen -A")
 	sshdIdx := strings.Index(script, `exec /usr/sbin/sshd -D -e -p "$ssh_port"`)
@@ -230,14 +230,14 @@ import errno, fcntl, os, re, secrets, stat, sys`)
 		}
 		return string(out)
 	}())
-	markerName := ".crabbox-cache-owned-" + uidStr
-	if err := os.WriteFile(filepath.Join(pnpmCache, markerName), nil, 0o644); err != nil {
+	markerName := ".crabbox-cache-owned"
+	if err := os.WriteFile(filepath.Join(pnpmCache, markerName), []byte(uidStr), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(varCachePnpm, markerName), nil, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(varCachePnpm, markerName), []byte(uidStr), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(nestedCache, markerName), nil, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(nestedCache, markerName), []byte(uidStr), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(victimPath, filepath.Join(npmCache, markerName)); err != nil {
@@ -384,8 +384,9 @@ fcntl.flock = _flock
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(npmMarkerBytes) != "nested-cache" {
-		t.Fatalf("npm cache marker recorded excluded paths %q, want %q", string(npmMarkerBytes), "nested-cache")
+	wantRun1Marker := uidStr + "\x00nested-cache"
+	if string(npmMarkerBytes) != wantRun1Marker {
+		t.Fatalf("npm cache marker recorded %q, want %q", string(npmMarkerBytes), wantRun1Marker)
 	}
 	victimBytes, err := os.ReadFile(victimPath)
 	if err != nil {
@@ -423,8 +424,8 @@ fcntl.flock = _flock
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(npmMarkerBytes) != 0 {
-		t.Fatalf("npm cache marker after full walk should be empty, got %q", string(npmMarkerBytes))
+	if string(npmMarkerBytes) != uidStr {
+		t.Fatalf("npm cache marker after full walk should be %q, got %q", uidStr, string(npmMarkerBytes))
 	}
 
 	// Run 3: both pnpmCache and npmCache now have full-coverage markers; neither is locked or traversed.
@@ -440,7 +441,7 @@ fcntl.flock = _flock
 	}
 
 	// Run 4: adding a deeper nested cache under an already-marked parent repairs intermediate
-	// ancestor directories inside the parent without re-walking or locking the parent volume.
+	// ancestor directories and records the newly excluded path without re-walking the parent volume.
 	deepNestedParent := filepath.Join(npmCache, "sub")
 	deepNestedCache := filepath.Join(deepNestedParent, "deep-nested")
 	if err := os.MkdirAll(deepNestedCache, 0o755); err != nil {
@@ -460,8 +461,16 @@ fcntl.flock = _flock
 	}
 	for _, forbidden := range []string{":pnpmCache\n", ":npmCache\n", ":nestedCache\n", ":nestedFile\n"} {
 		if strings.Contains(trace4, forbidden) {
-			t.Fatalf("run 4 must not lock or re-walk already-marked parent caches (%q); trace:\n%s", strings.TrimSpace(forbidden), trace4)
+			t.Fatalf("run 4 must not re-walk already-marked parent caches (%q); trace:\n%s", strings.TrimSpace(forbidden), trace4)
 		}
+	}
+	npmMarkerBytes, err = os.ReadFile(npmMarkerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRun4Marker := uidStr + "\x00sub/deep-nested"
+	if string(npmMarkerBytes) != wantRun4Marker {
+		t.Fatalf("run 4 must record newly excluded nested path %q, got %q", wantRun4Marker, string(npmMarkerBytes))
 	}
 	lockInfo, err := os.Lstat(filepath.Join(npmCache, markerName+".lock"))
 	if err != nil {
@@ -474,23 +483,76 @@ fcntl.flock = _flock
 		t.Fatalf("cache init must lock dedicated 0600 lock file, not cache directory:\n%s", trace1)
 	}
 
-	// Run 5: an oversized marker file is rejected by size bound and replaced cleanly.
-	if err := os.WriteFile(npmMarkerPath, []byte(strings.Repeat("x", 4096)), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	// Run 5: removing deepNestedCache triggers repair of the newly visible mountpoint directory.
 	trace5 := runHarness(
 		filepath.Join(tmp, "trace5.log"),
 		"CRABBOX_CACHE_VOLUME_PATH_0="+pnpmCache,
 		"CRABBOX_CACHE_VOLUME_PATH_1="+npmCache,
 	)
-	if !strings.Contains(trace5, "fchown:npmCache\n") {
-		t.Fatalf("run 5 must re-initialize cache when marker exceeds valid payload size:\n%s", trace5)
+	for _, want := range []string{"fchown:npmCache\n", "fchown:deepNestedCache\n"} {
+		if !strings.Contains(trace5, want) {
+			t.Fatalf("run 5 must re-walk parent after nested mount removal (%q):\n%s", strings.TrimSpace(want), trace5)
+		}
 	}
 	npmMarkerBytes, err = os.ReadFile(npmMarkerPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(npmMarkerBytes) != 0 {
-		t.Fatalf("run 5 must replace oversized marker with valid empty marker, got %d bytes", len(npmMarkerBytes))
+	if string(npmMarkerBytes) != uidStr {
+		t.Fatalf("run 5 must restore full-coverage marker %q, got %q", uidStr, string(npmMarkerBytes))
+	}
+
+	// Run 6: an oversized marker file is rejected by size bound and replaced cleanly.
+	if err := os.WriteFile(npmMarkerPath, []byte(strings.Repeat("x", 4096)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	trace6 := runHarness(
+		filepath.Join(tmp, "trace6.log"),
+		"CRABBOX_CACHE_VOLUME_PATH_0="+pnpmCache,
+		"CRABBOX_CACHE_VOLUME_PATH_1="+npmCache,
+	)
+	if !strings.Contains(trace6, "fchown:npmCache\n") {
+		t.Fatalf("run 6 must re-initialize cache when marker exceeds valid payload size:\n%s", trace6)
+	}
+	npmMarkerBytes, err = os.ReadFile(npmMarkerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(npmMarkerBytes) != uidStr {
+		t.Fatalf("run 6 must replace oversized marker with %q, got %q", uidStr, string(npmMarkerBytes))
+	}
+
+	// Run 7: symlinked home_dir and /var/cache/crabbox roots do not abort bootstrap or traverse outside targets.
+	symlinkHome := filepath.Join(tmp, "symlink-home")
+	symlinkCacheRoot := filepath.Join(tmp, "symlink-cache-root")
+	if err := os.Symlink(outsideDir, symlinkHome); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, symlinkCacheRoot); err != nil {
+		t.Fatal(err)
+	}
+	symlinkHarness := strings.Join([]string{
+		"set -eu",
+		`user="crabbox"`,
+		`home_dir="` + symlinkHome + `"`,
+		bootstrapScript[managedStart:managedEnd],
+		strings.ReplaceAll(bootstrapScript[cacheStart:cacheEnd], "/var/cache/crabbox", symlinkCacheRoot),
+	}, "\n")
+	trace7Log := filepath.Join(tmp, "trace7.log")
+	cmd7 := exec.CommandContext(t.Context(), "/bin/sh", "-c", symlinkHarness)
+	cmd7.Env = []string{
+		"PATH=" + binDir + ":" + os.Getenv("PATH"),
+		"PYTHONPATH=" + pyHookDir,
+		"CRABBOX_TEST_TRACE_LOG=" + trace7Log,
+		"CRABBOX_TEST_TRACE_PATHS=" + tracePaths,
+		"CRABBOX_MANAGED_HOME=1",
+	}
+	if out, err := cmd7.CombinedOutput(); err != nil {
+		t.Fatalf("symlinked roots must not abort bootstrap: %v\n%s", err, out)
+	}
+	if b, err := os.ReadFile(trace7Log); err == nil {
+		if strings.Contains(string(b), ":outsideDir\n") || strings.Contains(string(b), ":victimPath\n") {
+			t.Fatalf("symlinked roots must not traverse outside target:\n%s", string(b))
+		}
 	}
 }
