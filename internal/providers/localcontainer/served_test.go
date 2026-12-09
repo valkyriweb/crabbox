@@ -145,8 +145,8 @@ func TestServedBootstrapGeneratesHostKeyAfterBootstrapAndBeforeSSHD(t *testing.T
 	if !(rmIdx < homeChownIdx && homeChownIdx < cacheChownIdx && cacheChownIdx < nodeIdx && nodeIdx < keygenIdx && keygenIdx < sshdIdx) {
 		t.Fatalf("unexpected served bootstrap ordering: rm=%d home=%d cache=%d node=%d keygen=%d sshd=%d", rmIdx, homeChownIdx, cacheChownIdx, nodeIdx, keygenIdx, sshdIdx)
 	}
-	if strings.Contains(script, `chown -R "$user" "$home_dir"`) || strings.Contains(script, `chown -R "$user" "$cache_path"`) {
-		t.Fatal("served bootstrap must not unconditionally recursively chown home_dir or shared cache volumes")
+	if strings.Contains(script, `chown -R "$user" "$home_dir"`) || strings.Contains(script, `chown -R "$user" "$cache_path"`) || strings.Contains(script, `chown -R "$user" /var/cache/crabbox`) {
+		t.Fatal("served bootstrap must not unconditionally recursively chown home_dir, /var/cache/crabbox, or shared cache volumes")
 	}
 }
 
@@ -159,12 +159,25 @@ func TestBootstrapOwnershipSkipsLiveSharedCacheVolumes(t *testing.T) {
 	}
 	tmp := t.TempDir()
 	homeDir := filepath.Join(tmp, "home")
+	cacheRoot := filepath.Join(tmp, "var-cache-crabbox")
+	varCachePnpm := filepath.Join(cacheRoot, "pnpm")
+	varCacheNpm := filepath.Join(cacheRoot, "npm")
 	outsideDir := filepath.Join(tmp, "outside")
 	pnpmCache := filepath.Join(homeDir, ".local", "share", "pnpm", "store")
 	pnpmTmp := filepath.Join(pnpmCache, "v11", ".tmp")
 	localBin := filepath.Join(homeDir, ".local", "bin")
 	npmCache := filepath.Join(homeDir, ".npm")
 	nestedCache := filepath.Join(npmCache, "nested-cache")
+	if err := os.MkdirAll(varCachePnpm, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(varCacheNpm, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	varCachePnpmFile := filepath.Join(varCachePnpm, "store-entry")
+	if err := os.WriteFile(varCachePnpmFile, []byte("pnpm"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.MkdirAll(pnpmTmp, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +214,7 @@ func TestBootstrapOwnershipSkipsLiveSharedCacheVolumes(t *testing.T) {
 	// Extract the exact managed-home and cache-volume ownership blocks from bootstrapScript.
 	managedStart := strings.Index(bootstrapScript, `if [ "${CRABBOX_MANAGED_HOME:-0}" = "1" ]; then`)
 	managedEnd := strings.Index(bootstrapScript, `if [ "${CRABBOX_DOCKER_SOCKET:-0}" = "1" ] && [ -S /var/run/docker.sock ]; then`)
-	cacheStart := strings.Index(bootstrapScript, `python3 - "$(id -u "$user")" <<'PY'
+	cacheStart := strings.Index(bootstrapScript, `python3 - "$(id -u "$user")" /var/cache/crabbox <<'PY'
 import errno, fcntl, os, re, secrets, stat, sys, time`)
 	cacheEnd := strings.Index(bootstrapScript, "if command -v sudo >/dev/null 2>&1; then")
 	if managedStart < 0 || managedEnd <= managedStart || cacheStart < 0 || cacheEnd <= cacheStart {
@@ -219,6 +232,9 @@ import errno, fcntl, os, re, secrets, stat, sys, time`)
 	}())
 	markerName := ".crabbox-cache-owned-" + uidStr
 	if err := os.WriteFile(filepath.Join(pnpmCache, markerName), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(varCachePnpm, markerName), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(nestedCache, markerName), nil, 0o644); err != nil {
@@ -287,6 +303,10 @@ fcntl.flock = _flock
 	}
 
 	tracePaths := strings.Join([]string{
+		"cacheRoot=" + cacheRoot,
+		"varCacheNpm=" + varCacheNpm,
+		"varCachePnpm=" + varCachePnpm,
+		"varCachePnpmFile=" + varCachePnpmFile,
 		"pnpmCache=" + pnpmCache,
 		"pnpmTmp=" + pnpmTmp,
 		"pnpmNestedItem=" + filepath.Join(pnpmTmp, "nested-item"),
@@ -305,7 +325,7 @@ fcntl.flock = _flock
 		`user="crabbox"`,
 		`home_dir="` + homeDir + `"`,
 		bootstrapScript[managedStart:managedEnd],
-		bootstrapScript[cacheStart:cacheEnd],
+		strings.ReplaceAll(bootstrapScript[cacheStart:cacheEnd], "/var/cache/crabbox", cacheRoot),
 	}, "\n")
 
 	runHarness := func(traceLog string, cacheEnv ...string) string {
@@ -330,19 +350,21 @@ fcntl.flock = _flock
 		return string(b)
 	}
 
-	// Run 1: pnpmCache and nestedCache are pre-marked; npmCache has a hostile symlink marker.
+	// Run 1: pnpmCache, varCachePnpm (under /var/cache/crabbox), and nestedCache are pre-marked;
+	// npmCache has a hostile symlink marker; varCacheNpm is an unmounted sibling under /var/cache/crabbox.
 	trace1 := runHarness(
 		filepath.Join(tmp, "trace1.log"),
 		"CRABBOX_CACHE_VOLUME_PATH_0="+pnpmCache,
 		"CRABBOX_CACHE_VOLUME_PATH_1="+npmCache,
 		"CRABBOX_CACHE_VOLUME_PATH_2="+nestedCache,
+		"CRABBOX_CACHE_VOLUME_PATH_3="+varCachePnpm,
 	)
-	for _, want := range []string{"fchown:localBin\n", "chown:localBinTool\n", "chown:bashrc\n", "fchown:npmCache\n", "scandir:npmCache\n"} {
+	for _, want := range []string{"fchown:cacheRoot\n", "fchown:varCacheNpm\n", "fchown:localBin\n", "chown:localBinTool\n", "chown:bashrc\n", "fchown:npmCache\n", "scandir:npmCache\n"} {
 		if !strings.Contains(trace1, want) {
 			t.Fatalf("run 1 missing expected operation %q in trace:\n%s", strings.TrimSpace(want), trace1)
 		}
 	}
-	for _, forbidden := range []string{":pnpmCache\n", ":pnpmTmp\n", ":pnpmNestedItem\n", ":outsideDir\n", ":victimPath\n", ":nestedCache\n", ":nestedFile\n"} {
+	for _, forbidden := range []string{":varCachePnpm\n", ":varCachePnpmFile\n", ":pnpmCache\n", ":pnpmTmp\n", ":pnpmNestedItem\n", ":outsideDir\n", ":victimPath\n", ":nestedCache\n", ":nestedFile\n"} {
 		if strings.Contains(trace1, forbidden) {
 			t.Fatalf("run 1 must not traverse or chown %q; trace:\n%s", strings.TrimSpace(forbidden), trace1)
 		}

@@ -3593,16 +3593,16 @@ if data:
 path.write_bytes(data + block)
 PY
 chown "$user" "$login_profile"
-chown -R "$user" /var/cache/crabbox
-# Shared named cache volumes are initialized once per target UID (for fresh or
-# image-seeded volumes) rather than recursively walked on every container start,
-# avoiding I/O contention and races against live concurrent leases. Post-init
-# root-owned writes inside an already-initialized shared cache are intentionally
-# not re-walked on later starts.
-python3 - "$(id -u "$user")" <<'PY'
+# Repair /var/cache/crabbox without descending into mounted shared cache volumes,
+# then initialize each named cache volume once per target UID (for fresh or
+# image-seeded volumes). Skipping repeated full-tree walks avoids I/O contention
+# and races against live concurrent leases; post-init root-owned writes inside an
+# already-initialized shared cache are intentionally not re-walked on later starts.
+python3 - "$(id -u "$user")" /var/cache/crabbox <<'PY'
 import errno, fcntl, os, re, secrets, stat, sys, time
 
 uid = int(sys.argv[1])
+cache_root = os.path.normpath(sys.argv[2])
 marker_uid = os.geteuid()
 marker_gid = os.getegid()
 marker_name = f".crabbox-cache-owned-{uid}"
@@ -3626,13 +3626,12 @@ def open_rel_dir(root_fd, parts):
         cur_fd = next_fd
     return cur_fd
 
-def init_tree(root_fd, cache_path):
-    other_caches = cache_set - {cache_path}
+def walk_tree(root_fd, root_path, skip_set, skip_marker=False):
     clean = True
-    stack = [((), cache_path)]
+    stack = [((), root_path)]
     while stack:
         parts, rel_path = stack.pop()
-        if rel_path in other_caches:
+        if rel_path in skip_set:
             continue
         try:
             cur_fd = open_rel_dir(root_fd, parts)
@@ -3645,10 +3644,10 @@ def init_tree(root_fd, cache_path):
             os.fchown(cur_fd, uid, -1)
             with os.scandir(cur_fd) as it:
                 for entry in it:
-                    if not parts and (entry.name == marker_name or entry.name.startswith(marker_name + ".tmp.")):
+                    if skip_marker and not parts and (entry.name == marker_name or entry.name.startswith(marker_name + ".tmp.")):
                         continue
                     child_path = os.path.normpath(os.path.join(rel_path, entry.name))
-                    if child_path in other_caches:
+                    if child_path in skip_set:
                         continue
                     try:
                         st = os.lstat(entry.name, dir_fd=cur_fd)
@@ -3709,16 +3708,25 @@ def repair_nested_ancestors(root_fd, current_excluded):
             finally:
                 os.close(anc_fd)
 
-def acquire_init_lock(dir_fd, timeout_s=5.0):
+def acquire_init_lock(dir_fd, cache_path, current_excluded, timeout_s=60.0):
     deadline = time.monotonic() + timeout_s
     while True:
         try:
             fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return True
         except BlockingIOError:
-            if time.monotonic() >= deadline:
+            if marker_covers(dir_fd, current_excluded):
                 return False
-            time.sleep(0.05)
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"timed out waiting for cache ownership lock on {cache_path}")
+            time.sleep(0.1)
+
+if cache_root not in cache_set:
+    cache_root_fd = os.open(cache_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        walk_tree(cache_root_fd, cache_root, cache_set, skip_marker=False)
+    finally:
+        os.close(cache_root_fd)
 
 for cache_path in caches:
     os.makedirs(cache_path, exist_ok=True)
@@ -3733,12 +3741,15 @@ for cache_path in caches:
         if marker_covers(dir_fd, current_excluded):
             repair_nested_ancestors(dir_fd, current_excluded)
             continue
-        locked = acquire_init_lock(dir_fd)
+        locked = acquire_init_lock(dir_fd, cache_path, current_excluded)
+        if not locked:
+            repair_nested_ancestors(dir_fd, current_excluded)
+            continue
         try:
             if marker_covers(dir_fd, current_excluded):
                 repair_nested_ancestors(dir_fd, current_excluded)
                 continue
-            if init_tree(dir_fd, cache_path):
+            if walk_tree(dir_fd, cache_path, cache_set - {cache_path}, skip_marker=True):
                 tmp_name = f"{marker_name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
                 fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dir_fd)
                 try:
@@ -3765,8 +3776,7 @@ for cache_path in caches:
                     except OSError:
                         pass
         finally:
-            if locked:
-                fcntl.flock(dir_fd, fcntl.LOCK_UN)
+            fcntl.flock(dir_fd, fcntl.LOCK_UN)
     finally:
         os.close(dir_fd)
 PY
