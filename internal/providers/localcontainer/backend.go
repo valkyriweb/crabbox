@@ -3821,7 +3821,7 @@ def recover_invalid_lock(dir_fd):
                     return False
             elif rst.st_uid != marker_uid or stat.S_IMODE(rst.st_mode) != 0o700:
                 return False
-            elif time.time() - rst.st_mtime > 10:
+            elif time.time() - rst.st_mtime > 2.0:
                 try:
                     os.rmdir(repair_name, dir_fd=dir_fd)
                 except OSError:
@@ -3853,7 +3853,7 @@ def recover_invalid_lock(dir_fd):
             pass
 
 def acquire_init_lock(dir_fd, cache_path):
-    for _ in range(40):
+    for _ in range(80):
         lfd = None
         try:
             lfd = os.open(lock_name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
@@ -3957,8 +3957,12 @@ for cache_path in caches:
         dir_fd = open_cache_dir(cache_path)
     except OSError as exc:
         if exc.errno in (errno.ELOOP, errno.EMLINK, errno.ENOTDIR):
-            continue
-        raise
+            if os.path.ismount(cache_path):
+                dir_fd = os.open(cache_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            else:
+                continue
+        else:
+            raise
     cache_real = os.path.realpath(cache_path)
     prefix = "/" if cache_path == "/" else cache_path + "/"
     real_prefix = "/" if cache_real == "/" else cache_real + "/"
@@ -3988,13 +3992,14 @@ for cache_path in caches:
                 continue
             if state == "update":
                 repair_nested_ancestors(dir_fd, cache_path, current_excluded, other_paths, other_ids)
-                write_marker(dir_fd, current_excluded)
+                if lock_fd is not None:
+                    write_marker(dir_fd, current_excluded)
                 continue
             try:
                 os.unlink(marker_name, dir_fd=dir_fd)
             except OSError:
                 pass
-            if walk_tree(dir_fd, cache_path, other_paths, other_ids, skip_marker=True):
+            if walk_tree(dir_fd, cache_path, other_paths, other_ids, skip_marker=True) and lock_fd is not None:
                 write_marker(dir_fd, current_excluded)
         finally:
             if lock_fd is not None:
