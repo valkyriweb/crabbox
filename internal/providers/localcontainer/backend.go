@@ -3458,12 +3458,21 @@ if [ "${CRABBOX_MANAGED_HOME:-0}" = "1" ]; then
 import errno, os, re, stat, sys
 
 home = os.path.normpath(sys.argv[1])
+home_real = os.path.realpath(home)
 uid = int(sys.argv[2])
-caches = {
+raw_caches = {
     os.path.normpath(v)
     for k, v in os.environ.items()
     if re.fullmatch(r"CRABBOX_CACHE_VOLUME_PATH_[0-9]+", k) and v
 }
+caches = raw_caches | {os.path.realpath(p) for p in raw_caches}
+cache_ids = set()
+for p in caches:
+    try:
+        st = os.stat(p)
+        cache_ids.add((st.st_dev, st.st_ino))
+    except OSError:
+        pass
 
 def open_rel_dir(root_fd, parts):
     cur_fd = os.dup(root_fd)
@@ -3477,7 +3486,10 @@ def open_rel_dir(root_fd, parts):
         cur_fd = next_fd
     return cur_fd
 
-if not any(home == c or home.startswith("/" if c == "/" else c + "/") for c in caches):
+def inside_cache(path):
+    return any(path == c or path.startswith("/" if c == "/" else c + "/") for c in caches)
+
+if not inside_cache(home) and not inside_cache(home_real):
     try:
         root_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as exc:
@@ -3488,7 +3500,8 @@ if not any(home == c or home.startswith("/" if c == "/" else c + "/") for c in c
             raise
     if root_fd is not None:
         try:
-            stack = [((), home)]
+            root_st = os.fstat(root_fd)
+            stack = [] if (root_st.st_dev, root_st.st_ino) in cache_ids else [((), home)]
             while stack:
                 parts, rel_path = stack.pop()
                 if rel_path in caches:
@@ -3500,6 +3513,9 @@ if not any(home == c or home.startswith("/" if c == "/" else c + "/") for c in c
                         continue
                     raise
                 try:
+                    cur_st = os.fstat(cur_fd)
+                    if (cur_st.st_dev, cur_st.st_ino) in cache_ids:
+                        continue
                     os.fchown(cur_fd, uid, -1)
                     with os.scandir(cur_fd) as it:
                         for entry in it:
@@ -3509,6 +3525,8 @@ if not any(home == c or home.startswith("/" if c == "/" else c + "/") for c in c
                             try:
                                 st = os.lstat(entry.name, dir_fd=cur_fd)
                             except FileNotFoundError:
+                                continue
+                            if (st.st_dev, st.st_ino) in cache_ids:
                                 continue
                             if stat.S_ISDIR(st.st_mode):
                                 stack.append((parts + (entry.name,), child_path))
@@ -3612,6 +3630,7 @@ import errno, fcntl, os, re, secrets, stat, sys
 uid = int(sys.argv[1])
 uid_bytes = str(uid).encode()
 cache_root = os.path.normpath(sys.argv[2])
+cache_root_real = os.path.realpath(cache_root)
 marker_uid = os.geteuid()
 marker_gid = os.getegid()
 marker_name = ".crabbox-cache-owned"
@@ -3621,7 +3640,14 @@ caches = [
     for k, v in sorted(os.environ.items())
     if re.fullmatch(r"CRABBOX_CACHE_VOLUME_PATH_[0-9]+", k) and v
 ]
-cache_set = set(caches)
+cache_set = set(caches) | {os.path.realpath(p) for p in caches}
+cache_ids = set()
+for p in cache_set:
+    try:
+        st = os.stat(p)
+        cache_ids.add((st.st_dev, st.st_ino))
+    except OSError:
+        pass
 transient_errnos = (errno.ENOENT, errno.ENOTDIR, errno.ELOOP)
 
 def open_rel_dir(root_fd, parts):
@@ -3636,7 +3662,7 @@ def open_rel_dir(root_fd, parts):
         cur_fd = next_fd
     return cur_fd
 
-def walk_tree(root_fd, root_path, skip_set, skip_marker=False):
+def walk_tree(root_fd, root_path, skip_set, skip_ids, skip_marker=False):
     clean = True
     stack = [((), root_path)]
     while stack:
@@ -3651,6 +3677,9 @@ def walk_tree(root_fd, root_path, skip_set, skip_marker=False):
                 continue
             raise
         try:
+            cur_st = os.fstat(cur_fd)
+            if (cur_st.st_dev, cur_st.st_ino) in skip_ids:
+                continue
             os.fchown(cur_fd, uid, -1)
             with os.scandir(cur_fd) as it:
                 for entry in it:
@@ -3669,6 +3698,8 @@ def walk_tree(root_fd, root_path, skip_set, skip_marker=False):
                             clean = False
                             continue
                         raise
+                    if (st.st_dev, st.st_ino) in skip_ids:
+                        continue
                     if stat.S_ISDIR(st.st_mode):
                         stack.append((parts + (entry.name,), child_path))
                     else:
@@ -3783,9 +3814,7 @@ def acquire_init_lock(dir_fd):
                 lfd = None
             if lfd is not None:
                 st = os.fstat(lfd)
-                if stat.S_ISREG(st.st_mode) and st.st_uid == marker_uid:
-                    os.fchmod(lfd, 0o600)
-                else:
+                if not (stat.S_ISREG(st.st_mode) and st.st_uid == marker_uid and stat.S_IMODE(st.st_mode) == 0o600 and st.st_nlink == 1):
                     os.close(lfd)
                     lfd = None
             if lfd is None:
@@ -3820,7 +3849,10 @@ def acquire_init_lock(dir_fd):
         os.close(lfd)
     return None
 
-if not any(cache_root == c or cache_root.startswith("/" if c == "/" else c + "/") for c in cache_set):
+def inside_cache(path):
+    return any(path == c or path.startswith("/" if c == "/" else c + "/") for c in cache_set)
+
+if not inside_cache(cache_root) and not inside_cache(cache_root_real):
     try:
         cache_root_fd = os.open(cache_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError as exc:
@@ -3831,17 +3863,23 @@ if not any(cache_root == c or cache_root.startswith("/" if c == "/" else c + "/"
             raise
     if cache_root_fd is not None:
         try:
-            walk_tree(cache_root_fd, cache_root, cache_set, skip_marker=False)
+            walk_tree(cache_root_fd, cache_root, cache_set, cache_ids, skip_marker=False)
         finally:
             os.close(cache_root_fd)
 
 for cache_path in caches:
     os.makedirs(cache_path, exist_ok=True)
+    cache_real = os.path.realpath(cache_path)
     prefix = "/" if cache_path == "/" else cache_path + "/"
+    real_prefix = "/" if cache_real == "/" else cache_real + "/"
     current_excluded = {
         os.fsencode(os.path.relpath(p, cache_path))
-        for p in cache_set
+        for p in caches
         if p != cache_path and p.startswith(prefix)
+    } | {
+        os.fsencode(os.path.relpath(os.path.realpath(p), cache_real))
+        for p in caches
+        if os.path.realpath(p) != cache_real and os.path.realpath(p).startswith(real_prefix)
     }
     try:
         dir_fd = os.open(cache_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -3851,6 +3889,9 @@ for cache_path in caches:
             continue
         raise
     try:
+        dir_st = os.fstat(dir_fd)
+        self_id = (dir_st.st_dev, dir_st.st_ino)
+        cache_ids.add(self_id)
         if marker_state(dir_fd, current_excluded) == "exact":
             repair_nested_ancestors(dir_fd, current_excluded)
             continue
@@ -3864,7 +3905,11 @@ for cache_path in caches:
                 repair_nested_ancestors(dir_fd, current_excluded)
                 write_marker(dir_fd, current_excluded)
                 continue
-            if walk_tree(dir_fd, cache_path, cache_set - {cache_path}, skip_marker=True):
+            try:
+                os.unlink(marker_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            if walk_tree(dir_fd, cache_path, cache_set - {cache_path, cache_real}, cache_ids - {self_id}, skip_marker=True):
                 write_marker(dir_fd, current_excluded)
         finally:
             if lock_fd is not None:
