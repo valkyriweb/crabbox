@@ -198,8 +198,24 @@ func TestBootstrapOwnershipSkipsLiveSharedCacheVolumes(t *testing.T) {
 		t.Fatalf("could not slice bootstrap ownership blocks: managed=%d..%d cache=%d..%d", managedStart, managedEnd, cacheStart, cacheEnd)
 	}
 
-	// Shim chown, id, and stat: simulate user UID 1000, pnpmCache already owned by 1000 (live shared volume),
-	// and npmCache owned by 0 (freshly populated/image-seeded volume needing first-use init).
+	// Pre-populate a root-owned marker in pnpmCache (already initialized live shared volume),
+	// leave npmCache without a marker (fresh/image-seeded volume needing first-use init),
+	// and pre-populate a non-root marker in a third cache (goCache) to verify spoofing is ignored.
+	goCache := filepath.Join(homeDir, ".cache", "go-build")
+	if err := os.MkdirAll(goCache, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pnpmMarker := filepath.Join(pnpmCache, ".crabbox-cache-owned-1000")
+	goMarker := filepath.Join(goCache, ".crabbox-cache-owned-1000")
+	if err := os.WriteFile(pnpmMarker, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(goMarker, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Shim chown, id, and stat: simulate user UID 1000, pnpmMarker owned by root (0),
+	// and goMarker owned by non-root (1000).
 	logFile := filepath.Join(tmp, "chown.log")
 	binDir := filepath.Join(tmp, "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
@@ -207,7 +223,7 @@ func TestBootstrapOwnershipSkipsLiveSharedCacheVolumes(t *testing.T) {
 	}
 	chownShim := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + logFile + "'\n"
 	idShim := "#!/bin/sh\necho 1000\n"
-	statShim := "#!/bin/sh\nfor a in \"$@\"; do target=\"$a\"; done\nif [ \"$target\" = '" + npmCache + "' ]; then echo 0; else echo 1000; fi\n"
+	statShim := "#!/bin/sh\nfor a in \"$@\"; do target=\"$a\"; done\nif [ \"$target\" = '" + pnpmMarker + "' ]; then echo 0; else echo 1000; fi\n"
 	for name, body := range map[string]string{"chown": chownShim, "id": idShim, "stat": statShim} {
 		if err := os.WriteFile(filepath.Join(binDir, name), []byte(body), 0o755); err != nil {
 			t.Fatal(err)
@@ -228,6 +244,7 @@ func TestBootstrapOwnershipSkipsLiveSharedCacheVolumes(t *testing.T) {
 		"CRABBOX_MANAGED_HOME=1",
 		"CRABBOX_CACHE_VOLUME_PATH_0=" + pnpmCache,
 		"CRABBOX_CACHE_VOLUME_PATH_1=" + npmCache,
+		"CRABBOX_CACHE_VOLUME_PATH_2=" + goCache,
 	}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("ownership harness failed: %v\n%s", err, out)
@@ -248,17 +265,53 @@ func TestBootstrapOwnershipSkipsLiveSharedCacheVolumes(t *testing.T) {
 		"-h crabbox " + filepath.Join(homeDir, ".bashrc"),
 		"-h crabbox " + filepath.Join(homeDir, ".linked"),
 		"-hR crabbox " + npmCache,
+		"0:0 " + filepath.Join(npmCache, ".crabbox-cache-owned-1000"),
+		"-hR crabbox " + goCache,
+		"0:0 " + goMarker,
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("missing expected chown invocation %q in:\n%s", want, joined)
 		}
 	}
+	if _, err := os.Stat(filepath.Join(npmCache, ".crabbox-cache-owned-1000")); err != nil {
+		t.Fatalf("expected completion marker in initialized cache: %v", err)
+	}
 	for _, line := range lines {
 		if strings.Contains(line, pnpmCache) {
-			t.Errorf("already-owned live shared cache volume must not be chowned: %q", line)
+			t.Errorf("initialized live shared cache volume must not be chowned: %q", line)
 		}
 		if strings.Contains(line, outsideDir) || strings.Contains(line, "shared.txt") {
 			t.Errorf("symlinked directory target outside home must not be touched: %q", line)
 		}
+	}
+
+	// Verify partial failure fallback: if chown -hR fails, root-only chown runs and NO completion marker is written.
+	partialCache := filepath.Join(homeDir, ".cache", "partial")
+	if err := os.MkdirAll(partialCache, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	partialLog := filepath.Join(tmp, "partial.log")
+	failRecursiveChown := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + partialLog + "'\nif [ \"$1\" = \"-hR\" ]; then exit 1; fi\n"
+	if err := os.WriteFile(filepath.Join(binDir, "chown"), []byte(failRecursiveChown), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd2 := exec.CommandContext(t.Context(), "/bin/sh", "-c", harness)
+	cmd2.Env = []string{
+		"PATH=" + binDir + ":" + os.Getenv("PATH"),
+		"CRABBOX_MANAGED_HOME=1",
+		"CRABBOX_CACHE_VOLUME_PATH_0=" + partialCache,
+	}
+	if out, err := cmd2.CombinedOutput(); err != nil {
+		t.Fatalf("partial-fallback harness failed: %v\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(partialCache, ".crabbox-cache-owned-1000")); !os.IsNotExist(err) {
+		t.Fatalf("partial chown failure must not write completion marker (err=%v)", err)
+	}
+	partialRaw, err := os.ReadFile(partialLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(partialRaw), "-h crabbox "+partialCache) {
+		t.Fatalf("expected root-only fallback chown on partial failure:\n%s", partialRaw)
 	}
 }

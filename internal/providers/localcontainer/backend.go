@@ -3573,8 +3573,19 @@ user_uid="$(id -u "$user")"
 env | sed -n 's/^CRABBOX_CACHE_VOLUME_PATH_[0-9][0-9]*=//p' | while IFS= read -r cache_path; do
   [ -n "$cache_path" ] || continue
   mkdir -p "$cache_path"
-  if [ ! -L "$cache_path" ] && [ "$(stat -c '%u' "$cache_path" 2>/dev/null || stat -f '%u' "$cache_path" 2>/dev/null || true)" != "$user_uid" ]; then
-    chown -hR "$user" "$cache_path" 2>/dev/null || chown -h "$user" "$cache_path"
+  if [ ! -L "$cache_path" ]; then
+    cache_marker="$cache_path/.crabbox-cache-owned-$user_uid"
+    if [ -f "$cache_marker" ] && [ ! -L "$cache_marker" ] && [ "$(stat -c '%u' "$cache_marker" 2>/dev/null || stat -f '%u' "$cache_marker" 2>/dev/null || true)" = "0" ]; then
+      continue
+    fi
+    if chown -hR "$user" "$cache_path" 2>/dev/null; then
+      rm -f "$cache_marker"
+      : > "$cache_marker"
+      chown 0:0 "$cache_marker"
+      chmod 0644 "$cache_marker"
+    else
+      chown -h "$user" "$cache_path"
+    fi
   fi
 done
 if command -v sudo >/dev/null 2>&1; then
