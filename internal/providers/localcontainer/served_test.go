@@ -202,7 +202,7 @@ func TestBootstrapOwnershipSkipsLiveSharedCacheVolumes(t *testing.T) {
 	managedStart := strings.Index(bootstrapScript, `if [ "${CRABBOX_MANAGED_HOME:-0}" = "1" ]; then`)
 	managedEnd := strings.Index(bootstrapScript, `if [ "${CRABBOX_DOCKER_SOCKET:-0}" = "1" ] && [ -S /var/run/docker.sock ]; then`)
 	cacheStart := strings.Index(bootstrapScript, `python3 - "$(id -u "$user")" <<'PY'
-import errno, fcntl, os, re, secrets, stat, sys`)
+import errno, fcntl, os, re, secrets, stat, sys, time`)
 	cacheEnd := strings.Index(bootstrapScript, "if command -v sudo >/dev/null 2>&1; then")
 	if managedStart < 0 || managedEnd <= managedStart || cacheStart < 0 || cacheEnd <= cacheStart {
 		t.Fatalf("could not slice bootstrap ownership blocks: managed=%d..%d cache=%d..%d", managedStart, managedEnd, cacheStart, cacheEnd)
@@ -243,7 +243,7 @@ import errno, fcntl, os, re, secrets, stat, sys`)
 	if err := os.MkdirAll(pyHookDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	siteCustomize := `import os
+	siteCustomize := `import fcntl, os
 _log_path = os.environ.get("CRABBOX_TEST_TRACE_LOG")
 _tracked = {}
 for _line in os.environ.get("CRABBOX_TEST_TRACE_PATHS", "").splitlines():
@@ -264,6 +264,7 @@ def _record(op, st):
 _orig_fchown = os.fchown
 _orig_chown = os.chown
 _orig_scandir = os.scandir
+_orig_flock = fcntl.flock
 def _fchown(fd, uid, gid):
     _record("fchown", os.fstat(fd))
     return _orig_fchown(fd, uid, gid)
@@ -273,9 +274,13 @@ def _chown(path, uid, gid, *, dir_fd=None, follow_symlinks=True):
 def _scandir(path="."):
     _record("scandir", os.fstat(path) if isinstance(path, int) else os.lstat(path))
     return _orig_scandir(path)
+def _flock(fd, op):
+    _record("flock", os.fstat(fd if isinstance(fd, int) else fd.fileno()))
+    return _orig_flock(fd, op)
 os.fchown = _fchown
 os.chown = _chown
 os.scandir = _scandir
+fcntl.flock = _flock
 `
 	if err := os.WriteFile(filepath.Join(pyHookDir, "sitecustomize.py"), []byte(siteCustomize), 0o644); err != nil {
 		t.Fatal(err)
@@ -400,7 +405,7 @@ os.scandir = _scandir
 		t.Fatalf("npm cache marker after full walk should be empty, got %q", string(npmMarkerBytes))
 	}
 
-	// Run 3: both pnpmCache and npmCache now have full-coverage markers; neither is traversed.
+	// Run 3: both pnpmCache and npmCache now have full-coverage markers; neither is locked or traversed.
 	trace3 := runHarness(
 		filepath.Join(tmp, "trace3.log"),
 		"CRABBOX_CACHE_VOLUME_PATH_0="+pnpmCache,
@@ -408,7 +413,32 @@ os.scandir = _scandir
 	)
 	for _, forbidden := range []string{":pnpmCache\n", ":pnpmTmp\n", ":pnpmNestedItem\n", ":npmCache\n", ":nestedCache\n", ":nestedFile\n"} {
 		if strings.Contains(trace3, forbidden) {
-			t.Fatalf("run 3 must skip initialized caches (%q); trace:\n%s", strings.TrimSpace(forbidden), trace3)
+			t.Fatalf("run 3 must skip and not lock initialized caches (%q); trace:\n%s", strings.TrimSpace(forbidden), trace3)
+		}
+	}
+
+	// Run 4: adding a deeper nested cache under an already-marked parent repairs intermediate
+	// ancestor directories inside the parent without re-walking or locking the parent volume.
+	deepNestedParent := filepath.Join(npmCache, "sub")
+	deepNestedCache := filepath.Join(deepNestedParent, "deep-nested")
+	if err := os.MkdirAll(deepNestedCache, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tracePaths += "\ndeepNestedParent=" + deepNestedParent + "\ndeepNestedCache=" + deepNestedCache
+	trace4 := runHarness(
+		filepath.Join(tmp, "trace4.log"),
+		"CRABBOX_CACHE_VOLUME_PATH_0="+pnpmCache,
+		"CRABBOX_CACHE_VOLUME_PATH_1="+npmCache,
+		"CRABBOX_CACHE_VOLUME_PATH_2="+deepNestedCache,
+	)
+	for _, want := range []string{"fchown:deepNestedParent\n", "fchown:deepNestedCache\n"} {
+		if !strings.Contains(trace4, want) {
+			t.Fatalf("run 4 missing expected operation %q in trace:\n%s", strings.TrimSpace(want), trace4)
+		}
+	}
+	for _, forbidden := range []string{":pnpmCache\n", ":npmCache\n", ":nestedCache\n", ":nestedFile\n"} {
+		if strings.Contains(trace4, forbidden) {
+			t.Fatalf("run 4 must not lock or re-walk already-marked parent caches (%q); trace:\n%s", strings.TrimSpace(forbidden), trace4)
 		}
 	}
 }

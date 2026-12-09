@@ -3594,8 +3594,13 @@ path.write_bytes(data + block)
 PY
 chown "$user" "$login_profile"
 chown -R "$user" /var/cache/crabbox
+# Shared named cache volumes are initialized once per target UID (for fresh or
+# image-seeded volumes) rather than recursively walked on every container start,
+# avoiding I/O contention and races against live concurrent leases. Post-init
+# root-owned writes inside an already-initialized shared cache are intentionally
+# not re-walked on later starts.
 python3 - "$(id -u "$user")" <<'PY'
-import errno, fcntl, os, re, secrets, stat, sys
+import errno, fcntl, os, re, secrets, stat, sys, time
 
 uid = int(sys.argv[1])
 marker_uid = os.geteuid()
@@ -3689,6 +3694,32 @@ def marker_covers(dir_fd, current_excluded):
     finally:
         os.close(mfd)
 
+def repair_nested_ancestors(root_fd, current_excluded):
+    for rel_bytes in current_excluded:
+        parts = tuple(p for p in os.fsdecode(rel_bytes).split(os.sep) if p)
+        for depth in range(1, len(parts)):
+            try:
+                anc_fd = open_rel_dir(root_fd, parts[:depth])
+            except OSError as exc:
+                if exc.errno in transient_errnos:
+                    break
+                raise
+            try:
+                os.fchown(anc_fd, uid, -1)
+            finally:
+                os.close(anc_fd)
+
+def acquire_init_lock(dir_fd, timeout_s=5.0):
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+
 for cache_path in caches:
     os.makedirs(cache_path, exist_ok=True)
     prefix = "/" if cache_path == "/" else cache_path + "/"
@@ -3699,35 +3730,43 @@ for cache_path in caches:
     }
     dir_fd = os.open(cache_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        fcntl.flock(dir_fd, fcntl.LOCK_EX)
         if marker_covers(dir_fd, current_excluded):
+            repair_nested_ancestors(dir_fd, current_excluded)
             continue
-        if init_tree(dir_fd, cache_path):
-            tmp_name = f"{marker_name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
-            fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dir_fd)
-            try:
-                os.fchown(fd, marker_uid, marker_gid)
-                os.fchmod(fd, 0o644)
-                payload = b"\x00".join(sorted(current_excluded))
-                view = memoryview(payload)
-                while view:
-                    written = os.write(fd, view)
-                    view = view[written:]
-            except BaseException:
+        locked = acquire_init_lock(dir_fd)
+        try:
+            if marker_covers(dir_fd, current_excluded):
+                repair_nested_ancestors(dir_fd, current_excluded)
+                continue
+            if init_tree(dir_fd, cache_path):
+                tmp_name = f"{marker_name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+                fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dir_fd)
+                try:
+                    os.fchown(fd, marker_uid, marker_gid)
+                    os.fchmod(fd, 0o644)
+                    payload = b"\x00".join(sorted(current_excluded))
+                    view = memoryview(payload)
+                    while view:
+                        written = os.write(fd, view)
+                        view = view[written:]
+                except BaseException:
+                    os.close(fd)
+                    try:
+                        os.unlink(tmp_name, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+                    raise
                 os.close(fd)
                 try:
-                    os.unlink(tmp_name, dir_fd=dir_fd)
+                    os.replace(tmp_name, marker_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                 except OSError:
-                    pass
-                raise
-            os.close(fd)
-            try:
-                os.replace(tmp_name, marker_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-            except OSError:
-                try:
-                    os.unlink(tmp_name, dir_fd=dir_fd)
-                except OSError:
-                    pass
+                    try:
+                        os.unlink(tmp_name, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+        finally:
+            if locked:
+                fcntl.flock(dir_fd, fcntl.LOCK_UN)
     finally:
         os.close(dir_fd)
 PY
