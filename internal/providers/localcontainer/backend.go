@@ -3451,44 +3451,55 @@ if [ -z "$home_dir" ]; then
 fi
 # Named cache mounts can create the home and intermediate parent directories
 # before useradd runs. Repair ownership inside the managed home (including
-# non-cache siblings under cache ancestors) without following symlinks or
-# recursing into mounted shared cache volumes.
+# non-cache siblings under cache ancestors) in one process without following
+# symlinks or descending into mounted shared cache volumes.
 if [ "${CRABBOX_MANAGED_HOME:-0}" = "1" ]; then
-  home_clean="${home_dir%/}"
-  [ -n "$home_clean" ] || home_clean=/
-  is_cache_mount() {
-    target_clean="${1%/}"
-    [ -n "$target_clean" ] || target_clean=/
-    while IFS= read -r cp; do
-      [ -n "$cp" ] || continue
-      cp_clean="${cp%/}"
-      [ -n "$cp_clean" ] || cp_clean=/
-      [ "$target_clean" = "$cp_clean" ] && return 0
-    done <<CRABBOX_CACHE_PATHS
-$(env | sed -n 's/^CRABBOX_CACHE_VOLUME_PATH_[0-9][0-9]*=//p')
-CRABBOX_CACHE_PATHS
-    return 1
-  }
-  chown_home_skip_caches() {
-    dir="$1"
-    if is_cache_mount "$dir"; then
-      return 0
-    fi
-    chown -h "$user" "$dir"
-    [ ! -L "$dir" ] && [ -d "$dir" ] || return 0
-    for entry in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
-      [ -e "$entry" ] || [ -L "$entry" ] || continue
-      if is_cache_mount "$entry"; then
-        continue
-      fi
-      if [ -L "$entry" ] || [ ! -d "$entry" ]; then
-        chown -h "$user" "$entry"
-      else
-        ( chown_home_skip_caches "$entry" )
-      fi
-    done
-  }
-  chown_home_skip_caches "$home_clean"
+  python3 - "$home_dir" "$(id -u "$user")" <<'PY'
+import os, re, stat, sys
+
+home = os.path.normpath(sys.argv[1])
+uid = int(sys.argv[2])
+caches = {
+    os.path.normpath(v)
+    for k, v in os.environ.items()
+    if re.fullmatch(r"CRABBOX_CACHE_VOLUME_PATH_[0-9]+", k) and v
+}
+
+def walk_dir(dir_fd, rel_path):
+    if rel_path in caches:
+        return
+    os.fchown(dir_fd, uid, -1)
+    with os.scandir(dir_fd) as it:
+        for entry in it:
+            child_path = os.path.normpath(os.path.join(rel_path, entry.name))
+            if child_path in caches:
+                continue
+            try:
+                st = os.lstat(entry.name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                try:
+                    child_fd = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+                except OSError:
+                    continue
+                try:
+                    walk_dir(child_fd, child_path)
+                finally:
+                    os.close(child_fd)
+            else:
+                try:
+                    os.chown(entry.name, uid, -1, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+
+if home not in caches:
+    root_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        walk_dir(root_fd, home)
+    finally:
+        os.close(root_fd)
+PY
 fi
 if [ "${CRABBOX_DOCKER_SOCKET:-0}" = "1" ] && [ -S /var/run/docker.sock ]; then
   socket_gid="$(stat -c '%g' /var/run/docker.sock 2>/dev/null || true)"
@@ -3569,25 +3580,96 @@ path.write_bytes(data + block)
 PY
 chown "$user" "$login_profile"
 chown -R "$user" /var/cache/crabbox
-user_uid="$(id -u "$user")"
-env | sed -n 's/^CRABBOX_CACHE_VOLUME_PATH_[0-9][0-9]*=//p' | while IFS= read -r cache_path; do
-  [ -n "$cache_path" ] || continue
-  mkdir -p "$cache_path"
-  if [ ! -L "$cache_path" ]; then
-    cache_marker="$cache_path/.crabbox-cache-owned-$user_uid"
-    if [ -f "$cache_marker" ] && [ ! -L "$cache_marker" ] && [ "$(stat -c '%u' "$cache_marker" 2>/dev/null || stat -f '%u' "$cache_marker" 2>/dev/null || true)" = "0" ]; then
-      continue
-    fi
-    if chown -hR "$user" "$cache_path" 2>/dev/null; then
-      rm -f "$cache_marker"
-      : > "$cache_marker"
-      chown 0:0 "$cache_marker"
-      chmod 0644 "$cache_marker"
-    else
-      chown -h "$user" "$cache_path"
-    fi
-  fi
-done
+python3 - "$(id -u "$user")" <<'PY'
+import fcntl, os, re, secrets, stat, sys
+
+uid = int(sys.argv[1])
+marker_uid = os.geteuid()
+marker_gid = os.getegid()
+marker_name = f".crabbox-cache-owned-{uid}"
+caches = [
+    os.path.normpath(v)
+    for k, v in sorted(os.environ.items())
+    if re.fullmatch(r"CRABBOX_CACHE_VOLUME_PATH_[0-9]+", k) and v
+]
+
+def init_tree(dir_fd):
+    ok = True
+    try:
+        os.fchown(dir_fd, uid, -1)
+    except OSError:
+        ok = False
+    try:
+        entries = list(os.scandir(dir_fd))
+    except OSError:
+        return False
+    for entry in entries:
+        if entry.name == marker_name or entry.name.startswith(marker_name + ".tmp."):
+            continue
+        try:
+            st = os.lstat(entry.name, dir_fd=dir_fd)
+        except OSError:
+            ok = False
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            try:
+                child_fd = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            except OSError:
+                ok = False
+                continue
+            try:
+                if not init_tree(child_fd):
+                    ok = False
+            finally:
+                os.close(child_fd)
+        else:
+            try:
+                os.chown(entry.name, uid, -1, dir_fd=dir_fd, follow_symlinks=False)
+            except OSError:
+                ok = False
+    return ok
+
+for cache_path in caches:
+    os.makedirs(cache_path, exist_ok=True)
+    try:
+        dir_fd = os.open(cache_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        continue
+    try:
+        fcntl.flock(dir_fd, fcntl.LOCK_EX)
+        try:
+            st = os.lstat(marker_name, dir_fd=dir_fd)
+            if stat.S_ISREG(st.st_mode) and st.st_uid == marker_uid:
+                continue
+        except FileNotFoundError:
+            pass
+        if init_tree(dir_fd):
+            tmp_name = f"{marker_name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+            try:
+                fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dir_fd)
+            except OSError:
+                continue
+            try:
+                os.fchown(fd, marker_uid, marker_gid)
+                os.fchmod(fd, 0o644)
+            except OSError:
+                os.close(fd)
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+                continue
+            os.close(fd)
+            try:
+                os.replace(tmp_name, marker_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            except OSError:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+    finally:
+        os.close(dir_fd)
+PY
 if command -v sudo >/dev/null 2>&1; then
   printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$user" > /etc/sudoers.d/crabbox
   chmod 440 /etc/sudoers.d/crabbox
