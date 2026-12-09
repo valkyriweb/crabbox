@@ -3814,31 +3814,38 @@ def recover_invalid_lock(dir_fd):
     except FileExistsError:
         try:
             rst = os.lstat(repair_name, dir_fd=dir_fd)
-            if not (stat.S_ISDIR(rst.st_mode) and rst.st_uid == marker_uid and stat.S_IMODE(rst.st_mode) == 0o700):
+            if not stat.S_ISDIR(rst.st_mode):
                 try:
                     os.unlink(repair_name, dir_fd=dir_fd)
                 except OSError:
-                    pass
+                    return False
+            elif rst.st_uid != marker_uid or stat.S_IMODE(rst.st_mode) != 0o700:
+                return False
             elif time.time() - rst.st_mtime > 10:
                 try:
                     os.rmdir(repair_name, dir_fd=dir_fd)
                 except OSError:
-                    pass
+                    return False
         except FileNotFoundError:
             pass
         time.sleep(0.05)
-        return
+        return True
     try:
         try:
             st = os.lstat(lock_name, dir_fd=dir_fd)
         except FileNotFoundError:
-            return
+            return True
         if is_valid_lock_stat(st):
-            return
+            return True
+        if stat.S_ISDIR(st.st_mode):
+            return False
         try:
             os.unlink(lock_name, dir_fd=dir_fd)
         except FileNotFoundError:
-            return
+            return True
+        except IsADirectoryError:
+            return False
+        return True
     finally:
         try:
             os.rmdir(repair_name, dir_fd=dir_fd)
@@ -3862,15 +3869,22 @@ def acquire_init_lock(dir_fd, cache_path):
             except OSError as exc:
                 if exc.errno == errno.ENOENT:
                     continue
-                if exc.errno not in (errno.ELOOP, errno.EMLINK, errno.EISDIR, errno.ENXIO, errno.EACCES):
+                if exc.errno == errno.EISDIR:
+                    return None
+                if exc.errno not in (errno.ELOOP, errno.EMLINK, errno.ENXIO, errno.EACCES):
                     raise
                 lfd = None
             if lfd is not None:
-                if not is_valid_lock_stat(os.fstat(lfd)):
+                st = os.fstat(lfd)
+                if stat.S_ISDIR(st.st_mode):
+                    os.close(lfd)
+                    return None
+                if not is_valid_lock_stat(st):
                     os.close(lfd)
                     lfd = None
             if lfd is None:
-                recover_invalid_lock(dir_fd)
+                if not recover_invalid_lock(dir_fd):
+                    return None
                 continue
         try:
             fcntl.flock(lfd, fcntl.LOCK_EX)
@@ -3888,6 +3902,37 @@ def acquire_init_lock(dir_fd, cache_path):
             pass
         os.close(lfd)
     raise RuntimeError(f"failed to acquire cache ownership lock for {cache_path}")
+
+def open_cache_dir(cache_path):
+    parents = [
+        p for p in caches
+        if p != cache_path and cache_path.startswith("/" if p == "/" else p + "/")
+    ]
+    if not parents:
+        try:
+            return os.open(cache_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            os.makedirs(cache_path, exist_ok=True)
+            return os.open(cache_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    nearest = max(parents, key=len)
+    rel_parts = tuple(p for p in os.path.relpath(cache_path, nearest).split(os.sep) if p)
+    pfd = open_cache_dir(nearest)
+    try:
+        cur_fd = os.dup(pfd)
+        for part in rel_parts:
+            try:
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+            except FileNotFoundError:
+                os.mkdir(part, 0o755, dir_fd=cur_fd)
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+            except BaseException:
+                os.close(cur_fd)
+                raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    finally:
+        os.close(pfd)
 
 def inside_cache(path):
     return any(path == c or path.startswith("/" if c == "/" else c + "/") for c in cache_set)
@@ -3908,7 +3953,12 @@ if not inside_cache(cache_root) and not inside_cache(cache_root_real):
             os.close(cache_root_fd)
 
 for cache_path in caches:
-    os.makedirs(cache_path, exist_ok=True)
+    try:
+        dir_fd = open_cache_dir(cache_path)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK, errno.ENOTDIR):
+            continue
+        raise
     cache_real = os.path.realpath(cache_path)
     prefix = "/" if cache_path == "/" else cache_path + "/"
     real_prefix = "/" if cache_real == "/" else cache_real + "/"
@@ -3921,13 +3971,6 @@ for cache_path in caches:
         for p in caches
         if os.path.realpath(p) != cache_real and os.path.realpath(p).startswith(real_prefix)
     }
-    try:
-        dir_fd = os.open(cache_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.EMLINK, errno.ENOTDIR):
-            os.chown(cache_path, uid, -1, follow_symlinks=False)
-            continue
-        raise
     try:
         dir_st = os.fstat(dir_fd)
         self_id = (dir_st.st_dev, dir_st.st_ino)
