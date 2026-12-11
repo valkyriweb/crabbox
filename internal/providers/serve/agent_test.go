@@ -25,7 +25,7 @@ func TestServeMachinesMonthlyUsage(t *testing.T) {
 				if r.URL.Path != "/v1/serve/machines" {
 					t.Errorf("unexpected path %s", r.URL.Path)
 				}
-				fmt.Fprint(w, `{"machines":[{"machineID":"machine-a","name":"build-mac","online":true,"cpus":8,"memoryMB":16384,"usage":{"month":"2026-05","leases":3,"activeLeases":1,"runtimeSeconds":5400,"cpuSeconds":21600}},{"machineID":"machine-b","name":"legacy"}]}`)
+				fmt.Fprint(w, `{"machines":[{"machineID":"machine-a","name":"build-mac","online":true,"cpus":8,"memoryMB":16384,"freeCPUs":6,"allocatedCPUs":2,"allocatedLeases":1,"usage":{"month":"2026-05","leases":3,"activeLeases":1,"runtimeSeconds":5400,"cpuSeconds":21600}},{"machineID":"machine-b","name":"legacy"},{"machineID":"machine-c","name":"leaving","online":true,"draining":true}]}`)
 			}))
 			defer server.Close()
 			var out bytes.Buffer
@@ -46,11 +46,17 @@ func TestServeMachinesMonthlyUsage(t *testing.T) {
 				if err := json.Unmarshal(out.Bytes(), &result); err != nil {
 					t.Fatal(err)
 				}
-				if len(result.Machines) != 2 || result.Machines[0].Usage == nil || result.Machines[0].Usage.CPUSeconds != 21600 || result.Machines[1].Usage != nil {
+				if len(result.Machines) != 3 || result.Machines[0].Usage == nil || result.Machines[0].Usage.CPUSeconds != 21600 || result.Machines[1].Usage != nil {
 					t.Fatalf("monthly usage lost: %s", &out)
 				}
+				if !strings.Contains(out.String(), `"name":"legacy"`) || strings.Count(out.String(), `"online":false`) != 1 || strings.Count(out.String(), `"online":true`) != 2 {
+					t.Fatalf("listing must state online for every machine: %s", &out)
+				}
+				if strings.Count(out.String(), `"freeCPUs":6,"allocatedCPUs":2,"allocatedLeases":1`) != 1 || strings.Count(out.String(), `"freeCPUs"`) != 1 {
+					t.Fatalf("listing must pass on the broker's allocation figures and invent none: %s", &out)
+				}
 			} else {
-				for _, want := range []string{"machine-a build-mac", "month=2026-05 served=3 runtime=1h30m0s cpu-hours=6.00", "machine-b legacy"} {
+				for _, want := range []string{"machine-a build-mac", "month=2026-05 served=3 runtime=1h30m0s cpu-hours=6.00", "machine-a build-mac online=true cpus=8 memoryMB=16384 availability=available", "machine-b legacy online=false cpus=0 memoryMB=0 availability=offline", "machine-c leaving online=true cpus=0 memoryMB=0 availability=draining"} {
 					if !strings.Contains(out.String(), want) {
 						t.Fatalf("missing %q in %s", want, &out)
 					}
@@ -138,9 +144,12 @@ func TestAgentRestartReconcilesDuringSlowImagePreparation(t *testing.T) {
 	if err := saved.save(); err != nil {
 		t.Fatal(err)
 	}
+	cfg := core.Config{Coordinator: server.URL, CoordToken: "synthetic", LocalContainer: core.LocalContainerConfig{Runtime: "docker", Image: l.Image}}
+	// This runtime mock implements Docker even on hosts with only Podman.
+	core.MarkLocalContainerRuntimeExplicit(&cfg)
 	done := make(chan error, 1)
 	go func() {
-		done <- (Provider{}).RunAgent(ctx, core.Config{Coordinator: server.URL, CoordToken: "synthetic", LocalContainer: core.LocalContainerConfig{Runtime: "docker", Image: l.Image}}, core.Runtime{Exec: f, Stdout: io.Discard, Stderr: io.Discard}, []string{"--state-dir", dir, "--memory", "2g", "--cpus", "2", "--advertise-address", candidates[0].Address, "--no-cache-volumes", "--poll-interval", "500ms"})
+		done <- (Provider{}).RunAgent(ctx, cfg, core.Runtime{Exec: f, Stdout: io.Discard, Stderr: io.Discard}, []string{"--state-dir", dir, "--memory", "2g", "--cpus", "2", "--advertise-address", candidates[0].Address, "--no-cache-volumes", "--poll-interval", "500ms"})
 	}()
 	defer func() {
 		cancel()
@@ -261,13 +270,63 @@ func TestAgentReconciliationOwnershipAndDeadlines(t *testing.T) {
 			if err := a.poll(context.Background()); err != nil {
 				t.Fatal(err)
 			}
+			if len(f.removed) != 0 {
+				t.Fatalf("removed before grace=%v", f.removed)
+			}
+			if err := a.poll(context.Background()); err != nil {
+				t.Fatal(err)
+			}
 			if len(f.removed) != 1 || f.removed[0] != "own" {
 				t.Fatalf("removed=%v", f.removed)
 			}
 		})
 	}
 }
-func TestLocalDeadlinesWhileCoordinatorOffline(t *testing.T) {
+func TestAgentRemovalReasonsAndGraceReset(t *testing.T) {
+	const id = "cbx_123456abcdef"
+	fresh := assignment{ID: id, MachineID: "m", CPUs: 1, MemoryMB: 1, Image: "image", State: "running", ExpiresAt: time.Now().Add(time.Hour), IdleDeadline: time.Now().Add(time.Hour).UnixMilli()}
+	past := time.Now().Add(-time.Second)
+	for _, tc := range []struct {
+		name      string
+		replies   []heartbeat
+		wantAfter int
+		reason    string
+	}{
+		{"missing twice", []heartbeat{{}, {}}, 2, "missing from active after grace"},
+		{"reappears then missing", []heartbeat{{}, {Assignments: []assignment{fresh}}, {}, {}}, 4, "missing from active after grace"},
+		{"explicit stop", []heartbeat{{Stop: []string{id}}}, 1, "stop"},
+		{"deadline", []heartbeat{{Assignments: []assignment{{ID: id, MachineID: "m", CPUs: 1, MemoryMB: 1, Image: "image", ExpiresAt: past, IdleDeadline: fresh.IdleDeadline}}}}, 1, "deadline passed: " + past.Format(time.RFC3339Nano)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls int
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(tc.replies[calls])
+				calls++
+			}))
+			defer server.Close()
+			coord, err := core.NewCoordinatorClient(core.Config{Coordinator: server.URL, CoordToken: "synthetic"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := &fakeContainers{items: []localcontainer.ServedContainer{{ID: "owned", LeaseID: id, Labels: map[string]string{"crabbox.serve": "true", "crabbox.serve.machine": "m"}}}}
+			var logs bytes.Buffer
+			a := agent{coord: coord, containers: f, opts: options{stateDir: t.TempDir()}, state: localState{Machine: machine{MachineID: "m", CPUs: 2, MemoryMB: 2, Image: "image"}, Assignments: map[string]assignment{id: fresh}}, rt: core.Runtime{Stderr: &logs}}
+			for i := range tc.replies {
+				if err := a.poll(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				if i+1 < tc.wantAfter && len(f.removed) != 0 {
+					t.Fatalf("early removal on pass %d", i+1)
+				}
+			}
+			if len(f.removed) != 1 || !strings.Contains(logs.String(), "lease "+id+": "+tc.reason) {
+				t.Fatalf("removed=%v logs=%q", f.removed, logs.String())
+			}
+		})
+	}
+}
+
+func TestOfflineCoordinatorCannotAuthorizeLocalRemoval(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(503) }))
 	defer server.Close()
 	c, err := core.NewCoordinatorClient(core.Config{Coordinator: server.URL, CoordToken: "synthetic"})
@@ -287,8 +346,8 @@ func TestLocalDeadlinesWhileCoordinatorOffline(t *testing.T) {
 			if err := a.poll(context.Background()); err == nil {
 				t.Fatal("expected unreachable broker")
 			}
-			if len(f.removed) != 1 {
-				t.Fatal(f.removed)
+			if len(f.removed) != 0 {
+				t.Fatalf("offline coordinator cannot confirm deadline: %v", f.removed)
 			}
 		})
 	}
@@ -328,7 +387,7 @@ func TestServeTargetUsesSharedReadinessThroughProxy(t *testing.T) {
 	}
 }
 
-func TestRejectedOwnerStillCleansLocalDeadlines(t *testing.T) {
+func TestRejectedOwnerCannotAuthorizeLocalRemoval(t *testing.T) {
 	for _, kind := range []string{"ttl", "idle"} {
 		t.Run(kind, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -351,8 +410,8 @@ func TestRejectedOwnerStillCleansLocalDeadlines(t *testing.T) {
 			if err := a.poll(context.Background()); err == nil || !strings.Contains(err.Error(), "serve_not_enabled") {
 				t.Fatalf("error=%v", err)
 			}
-			if len(f.removed) != 1 {
-				t.Fatal(f.removed)
+			if len(f.removed) != 0 {
+				t.Fatalf("rejected heartbeat cannot confirm deadline: %v", f.removed)
 			}
 		})
 	}
@@ -495,5 +554,33 @@ func TestAgentRunPacesHeartbeatReceipts(t *testing.T) {
 		if gap < interval {
 			t.Errorf("heartbeat gap %d = %s, want >= %s", i, gap, interval)
 		}
+	}
+}
+
+func TestCacheVolumesDefaultsAndMachineScope(t *testing.T) {
+	got := cacheVolumes("m1", nil)
+	paths := map[string]string{}
+	for _, volume := range got {
+		paths[volume.Key] = volume.Path
+	}
+	for key, path := range map[string]string{
+		"serve-m1-pnpm":     "/home/crabbox/.local/share/pnpm/store",
+		"serve-m1-npm":      "/home/crabbox/.npm",
+		"serve-m1-go-build": "/home/crabbox/.cache/go-build",
+		"serve-m1-go-mod":   "/home/crabbox/go/pkg/mod",
+		"serve-m1-pip":      "/home/crabbox/.cache/pip",
+		"serve-m1-browsers": "/home/crabbox/.cache/ms-playwright",
+		"serve-m1-tools":    "/home/crabbox/.cache/crabbox-tools",
+	} {
+		if paths[key] != path {
+			t.Errorf("default cache volume %s = %q, want %q", key, paths[key], path)
+		}
+	}
+	if len(got) != 7 {
+		t.Fatalf("default cache volumes = %v", got)
+	}
+	configured := []core.CacheVolumeConfig{{Key: "own", Path: "/cache"}}
+	if got := cacheVolumes("m2", configured); len(got) != 1 || got[0].Key != "serve-m2-own" || configured[0].Key != "own" {
+		t.Fatalf("configured cache volumes = %v (input %v)", got, configured)
 	}
 }

@@ -2,11 +2,16 @@ package localcontainer
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -255,6 +260,12 @@ func TestServedPrepare(t *testing.T) {
 							if !strings.Contains(a[len(a)-1], bootstrapTools) {
 								t.Fatal("missing tool probe")
 							}
+							if !strings.Contains(a[len(a)-1], "pkg-config --exists openssl && cargo --version && rustc --version") || !strings.Contains(a[len(a)-1], " cargo rustc ") || !strings.Contains(a[len(a)-1], " cc make pkg-config xz unzip jq ") {
+								t.Fatal("tool probe must require the C and Rust toolchains")
+							}
+							if !strings.Contains(a[len(a)-1], " go pip3 pytest pnpm ") || !strings.Contains(a[len(a)-1], "import ensurepip, venv") || !strings.Contains(a[len(a)-1], `"$(pnpm --version 2>/dev/null)" = "`+servedPnpmVersion+`"`) {
+								t.Fatal("tool probe must require Go, the Python test tools and the pinned pnpm")
+							}
 							if !strings.Contains(a[len(a)-1], "node --version") || !strings.Contains(a[len(a)-1], servedNodeVersion) {
 								t.Fatal("tool probe must require the pinned node version")
 							}
@@ -271,7 +282,7 @@ func TestServedPrepare(t *testing.T) {
 							if noProxy := slices.Contains(a, "--http-proxy=false"); noProxy != (runtimeName == "podman") {
 								t.Fatalf("runtime=%s http-proxy=false=%v args=%v", runtimeName, noProxy, a)
 							}
-							if !strings.Contains(a[len(a)-1], bootstrapPackages) || !strings.Contains(a[len(a)-1], servedNodeInstallScript) || !strings.Contains(a[len(a)-1], "rm -f /etc/ssh/ssh_host_*") || !strings.Contains(a[len(a)-1], "/var/lib/apt/lists/*") {
+							if !strings.Contains(a[len(a)-1], bootstrapPackages) || !strings.Contains(a[len(a)-1], servedNodeInstallScript) || !strings.Contains(a[len(a)-1], servedRustInstallScript) || !strings.Contains(a[len(a)-1], servedPnpmInstallScript) || !strings.Contains(a[len(a)-1], servedBrowserLibrariesInstallScript) || !strings.Contains(a[len(a)-1], servedToolchainPackages) || !strings.Contains(a[len(a)-1], "rm -f /etc/ssh/ssh_host_*") || !strings.Contains(a[len(a)-1], "apt-get clean") || strings.Contains(a[len(a)-1], "/var/lib/apt/lists") {
 								t.Fatal("invalid preparation script")
 							}
 							if req.Stdout != &warning || req.Stderr != &warning {
@@ -320,7 +331,10 @@ func TestServedPrepare(t *testing.T) {
 					}
 					return core.LocalCommandResult{Stdout: output}, nil
 				}}
-				r := NewServedRuntime(core.Config{LocalContainer: core.LocalContainerConfig{Runtime: runtimeName, Image: "configured:stable"}}, core.Runtime{Exec: runner, Stderr: &warning})
+				cfg := core.Config{LocalContainer: core.LocalContainerConfig{Runtime: runtimeName, Image: "configured:stable"}}
+				// The mock chooses the runtime, not the host PATH.
+				core.MarkLocalContainerRuntimeExplicit(&cfg)
+				r := NewServedRuntime(cfg, core.Runtime{Exec: runner, Stderr: &warning})
 				r.preparedImageID = "stale-prepared"
 				r.baseImageID = "stale-base"
 				err := r.Prepare(ctx)
@@ -486,5 +500,235 @@ func TestServedNodeInstallScriptPinsAndVerifies(t *testing.T) {
 	}
 	if strings.Contains(servedNodeInstallScript, "apt-key") || strings.Contains(servedNodeInstallScript, "nodesource") {
 		t.Fatal("node install must not use external apt repositories")
+	}
+}
+
+func TestServedRustInstallScriptPinsAndVerifies(t *testing.T) {
+	for _, want := range []string{
+		"rustup_version=" + servedRustupVersion,
+		"b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55",
+		"9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282",
+		"https://static.rust-lang.org/rustup/archive/$rustup_version/$rust_target/rustup-init",
+		"sha256sum -c -",
+		"--profile minimal --default-toolchain stable",
+		"RUSTUP_HOME=/opt/rust/rustup CARGO_HOME=/opt/rust/cargo",
+		"/usr/local/bin/$rust_tool",
+		"chmod -R a+rX,go-w /opt/rust",
+	} {
+		if !strings.Contains(servedRustInstallScript, want) {
+			t.Fatalf("rust install script missing %q", want)
+		}
+	}
+	if strings.Contains(servedRustInstallScript, "sh.rustup.rs") || strings.Contains(servedRustInstallScript, "| sh -") {
+		t.Fatal("rust install must not pipe an unverified installer to a shell")
+	}
+	for _, pkg := range []string{"build-essential", "pkg-config", "libssl-dev", "xz-utils", "unzip", "jq", "golang-go", "python3-pip", "python3-venv", "python3-pytest"} {
+		if !strings.Contains(servedToolchainPackages, pkg) {
+			t.Fatalf("toolchain packages missing %q", pkg)
+		}
+	}
+	if servedPreparationRecipe != "v6" {
+		t.Fatalf("recipe=%q, want v6", servedPreparationRecipe)
+	}
+}
+
+func TestServedPnpmInstallScriptPinsAndVerifies(t *testing.T) {
+	for _, want := range []string{
+		"pnpm_version=" + servedPnpmVersion,
+		"pnpm_sha256=d0c42f9232c9685056b432f8b07631bbabd245d40ede9a982919c7a7ada40aa7",
+		"https://registry.npmjs.org/pnpm/-/pnpm-$pnpm_version.tgz",
+		"sha256sum -c -",
+		"--ignore-scripts",
+		"/usr/local/bin/$pnpm_bin",
+		`[ "$(/usr/local/bin/pnpm --version)" = "$pnpm_version" ]`,
+	} {
+		if !strings.Contains(servedPnpmInstallScript, want) {
+			t.Fatalf("pnpm install script missing %q", want)
+		}
+	}
+	if strings.Contains(servedPnpmInstallScript, "corepack") || strings.Contains(servedPnpmInstallScript, "| sh -") {
+		t.Fatal("pnpm install must use the verified tarball, not a download at first use or a piped installer")
+	}
+}
+
+func TestServedBrowserLibrariesInstallScriptResolvesRenamedPackages(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the install script needs a POSIX shell")
+	}
+	bin := t.TempDir()
+	// Only two packages have a t64 variant in this fixture distribution.
+	aptCache := "#!/bin/sh\ncase \"$2\" in libasound2t64|libglib2.0-0t64) exit 0 ;; *) exit 100 ;; esac\n"
+	aptGet := "#!/bin/sh\nprintf '%s\\n' \"$*\"\n"
+	for name, body := range map[string]string{"apt-cache": aptCache, "apt-get": aptGet} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", "set -eu\n"+servedBrowserLibrariesInstallScript)
+	cmd.Env = []string{"PATH=" + bin}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("install script failed: %v: %s", err, out)
+	}
+	got := strings.Fields(strings.TrimSpace(string(out)))
+	want := []string{"install", "-y", "--no-install-recommends"}
+	for _, pkg := range strings.Fields(servedBrowserLibraries) {
+		if pkg == "libasound2" || pkg == "libglib2.0-0" {
+			pkg += "t64"
+		}
+		want = append(want, pkg)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("apt-get arguments = %v, want %v", got, want)
+	}
+	for _, need := range []string{"libnss3", "libgbm1", "libasound2", "fonts-liberation"} {
+		if !slices.Contains(strings.Fields(servedBrowserLibraries), need) {
+			t.Fatalf("browser libraries missing %q", need)
+		}
+	}
+}
+
+func TestServedPreparedTagCoversToolchainRecipe(t *testing.T) {
+	sum := sha256.Sum256([]byte("sha256:base\n" + bootstrapPackages + " " + servedToolchainPackages + "\nv6"))
+	if got, want := servedPreparedTag("sha256:base"), fmt.Sprintf("crabbox-serve-prepared:%x", sum[:8]); got != want {
+		t.Fatalf("tag=%s want %s", got, want)
+	}
+}
+
+func TestServedPreparationRetriesAfterFailure(t *testing.T) {
+	previous := servedPreparationRetryInterval
+	servedPreparationRetryInterval = 5 * time.Millisecond
+	t.Cleanup(func() { servedPreparationRetryInterval = previous })
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	tag := servedPreparedTag("sha256:base")
+	image := servedImageFixture
+	var mu sync.Mutex
+	var warning strings.Builder
+	prepRuns, committed := 0, false
+	failures := 2
+	runner := &recordingRunner{runContext: func(_ context.Context, req core.LocalCommandRequest) (core.LocalCommandResult, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		a := req.Args
+		switch {
+		case a[0] == "image" && a[1] == "inspect" && a[2] == "configured:stable":
+			return core.LocalCommandResult{Stdout: image("sha256:base")}, nil
+		case a[0] == "image" && a[1] == "inspect" && a[2] == tag:
+			if !committed {
+				return core.LocalCommandResult{}, errors.New("no such image")
+			}
+			return core.LocalCommandResult{Stdout: image("sha256:prepared")}, nil
+		case a[0] == "run" && a[1] == "--rm":
+			return core.LocalCommandResult{Stdout: "prepare"}, nil
+		case a[0] == "run":
+			prepRuns++
+			if prepRuns <= failures {
+				return core.LocalCommandResult{}, errors.New("package mirror unreachable")
+			}
+		case a[0] == "commit":
+			committed = true
+		}
+		return core.LocalCommandResult{}, nil
+	}}
+	r := NewServedRuntime(core.Config{LocalContainer: core.LocalContainerConfig{Runtime: "docker", Image: "configured:stable"}}, core.Runtime{Exec: runner, Stderr: &lockedWriter{mu: &mu, w: &warning}})
+	if err := r.Prepare(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Prepare returns after the first attempt: a failure never blocks leases.
+	r.imageMu.RLock()
+	first := r.preparedImageID
+	r.imageMu.RUnlock()
+	if first != "" {
+		t.Fatalf("prepared image after a failed first attempt: %q", first)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		r.imageMu.RLock()
+		id := r.preparedImageID
+		r.imageMu.RUnlock()
+		if id == "sha256:prepared" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("preparation was not retried until it succeeded: id=%q", id)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// No further attempt follows a success.
+	time.Sleep(50 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if prepRuns != failures+1 {
+		t.Fatalf("preparation runs=%d want=%d", prepRuns, failures+1)
+	}
+	if got := strings.Count(warning.String(), "warning: serve image preparation failed"); got != failures {
+		t.Fatalf("warnings=%d want=%d: %q", got, failures, warning.String())
+	}
+}
+
+func TestServedPreparationRetryStopsWithTheAgent(t *testing.T) {
+	previous := servedPreparationRetryInterval
+	servedPreparationRetryInterval = 5 * time.Millisecond
+	t.Cleanup(func() { servedPreparationRetryInterval = previous })
+	ctx, cancel := context.WithCancel(context.Background())
+	var mu sync.Mutex
+	prepRuns := 0
+	runner := &recordingRunner{runContext: func(_ context.Context, req core.LocalCommandRequest) (core.LocalCommandResult, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		a := req.Args
+		switch {
+		case a[0] == "image" && a[1] == "inspect" && a[2] == "configured:stable":
+			return core.LocalCommandResult{Stdout: servedImageFixture("sha256:base")}, nil
+		case a[0] == "image" && a[1] == "inspect":
+			return core.LocalCommandResult{}, errors.New("no such image")
+		case a[0] == "run" && a[1] == "--rm":
+			return core.LocalCommandResult{Stdout: "prepare"}, nil
+		case a[0] == "run":
+			prepRuns++
+			cancel()
+			return core.LocalCommandResult{}, errors.New("package mirror unreachable")
+		}
+		return core.LocalCommandResult{}, nil
+	}}
+	r := NewServedRuntime(core.Config{LocalContainer: core.LocalContainerConfig{Runtime: "docker", Image: "configured:stable"}}, core.Runtime{Exec: runner, Stderr: io.Discard})
+	if err := r.Prepare(ctx); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(60 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if prepRuns != 1 {
+		t.Fatalf("preparation runs after the agent stopped=%d want=1", prepRuns)
+	}
+}
+
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  io.Writer
+}
+
+// Write is called by the runtime outside the fake runner, so it takes the lock itself.
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+func TestServedPreparationDeadline(t *testing.T) {
+	t.Setenv("CRABBOX_SERVE_PREPARE_TIMEOUT", "")
+	if got := servedPreparationDeadline(); got != 60*time.Minute {
+		t.Fatalf("default deadline = %s, want 1h", got)
+	}
+	t.Setenv("CRABBOX_SERVE_PREPARE_TIMEOUT", "90m")
+	if got := servedPreparationDeadline(); got != 90*time.Minute {
+		t.Fatalf("override deadline = %s, want 90m", got)
+	}
+	for _, bad := range []string{"soon", "0s", "-5m"} {
+		t.Setenv("CRABBOX_SERVE_PREPARE_TIMEOUT", bad)
+		if got := servedPreparationDeadline(); got != 60*time.Minute {
+			t.Fatalf("invalid %q deadline = %s, want default 1h", bad, got)
+		}
 	}
 }

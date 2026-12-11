@@ -222,31 +222,56 @@ results remain on stdout.
 
 After the first heartbeat and reconciliation, Serve probes the configured image
 in the background for `sshd`, Git, rsync,
-curl, sudo, Python 3, and the pinned Node.js/npm toolchain. If any are missing
-and `apt-get` is available, it installs the shared bootstrap packages and
-checksum-verified Node.js archive once in a temporary container, then
-commits a local prepared image. This uses ordinary Docker/Podman `run` and
+curl, sudo, Python 3, the pinned Node.js/npm toolchain, a C toolchain (`cc`,
+`make`, `pkg-config`, `xz`, `unzip`, `jq`, OpenSSL headers via `pkg-config openssl`),
+working Rust (`cargo`, `rustc`), Go, `pip3`, `pytest`, a Python that can create
+a venv, and the pinned pnpm. If any are
+missing and `apt-get` is available, it installs the shared bootstrap packages,
+`build-essential pkg-config libssl-dev xz-utils unzip jq golang-go python3-pip
+python3-venv python3-pytest`, the shared libraries headless Chromium needs, the
+checksum-verified Node.js archive, the checksum-verified pnpm tarball and the
+stable Rust toolchain once in a temporary container, then
+commits a local prepared image. Go, pip and pytest are the base distribution's
+versions. Browser binaries are not in the image: a lease downloads the build its
+test framework pins, and the `browsers` cache volume keeps it for the next lease. This uses ordinary Docker/Podman `run` and
 `commit`; it requires no buildx or Dockerfile. Preparation output goes to stderr.
 Images that already have the tools need no prepared copy. Images without
 `apt-get` skip background preparation and must provide the shared bootstrap
 dependencies themselves. Heartbeats and existing-lease reconciliation continue during
 preparation; new leases use the configured image with lease-time bootstrap until
 the prepared image is ready. If preparation fails, the agent prints a warning and uses
-the configured image, so leases install their tools at startup. Every served
+the configured image, so leases install their tools at startup. The agent tries
+the preparation again every 10 minutes until it succeeds or the agent stops, so
+a package mirror that was down at agent start does not leave the machine
+without its prepared image. Every served
 lease runs the same idempotent Node.js installer before starting SSH, including
 base-image fallbacks after preparation is pending, failed, or pruned. Host-key
 readiness waits for the pinned Node.js version and a working npm, so an early
 SSH host key cannot advertise a lease whose toolchain is still missing. An
 unsupported architecture or failed archive verification leaves the lease
 unready. Ordinary local-container leases do not acquire this Node.js policy.
+
+Rust is installed as root with a SHA256-pinned `rustup-init` (minimal profile,
+stable toolchain) under `/opt/rust` (`RUSTUP_HOME=/opt/rust/rustup`,
+`CARGO_HOME=/opt/rust/cargo`). The toolchain's `cargo`, `rustc`, `rustdoc` and
+`rustfmt` (when present) are linked into `/usr/local/bin`, and `rustup` is linked
+too. The image environment is unchanged, so lease users keep their own
+`~/.cargo` for the registry and build cache; `/opt/rust` is world-readable and
+not writable by lease users. Rust and the C toolchain exist only in prepared
+images: lease-time fallback bootstrap does not install them. Preparation is
+bounded to 60 minutes (`CRABBOX_SERVE_PREPARE_TIMEOUT`).
 Failure to pull or inspect the configured image still stops agent startup.
 
 The tag is `crabbox-serve-prepared:<hash>`, where the hash is the first 16 hex
-digits of SHA-256 over the base runtime image ID, package list, and recipe
+digits of SHA-256 over the base runtime image ID, package lists, and recipe
 version. Subsequent agent starts reuse that tag. The image has labels
 `crabbox.serve.prepared=true`, `crabbox.serve.base-reference`, and
 `crabbox.serve.base-image-id`. Preparation preserves the base command,
-entrypoint, user, and environment, and removes SSH host keys and apt lists.
+entrypoint, user, and environment, removes SSH host keys and the apt download
+cache, and keeps the apt package lists from preparation time, so a lease can run
+`sudo apt-get install <pkg>` without `apt-get update` first. Lists age with the
+prepared image; if a package version was superseded since then, apt reports 404
+and `sudo apt-get update` fixes it.
 Each served container generates its own host keys, including when the
 configured image already contained keys.
 
@@ -267,10 +292,13 @@ response (including errors) plus the interval. Slow container work cannot
 compress successive heartbeat requests below that interval.
 
 The coordinator considers machines online for 30 seconds after their last
-heartbeat. After 90 seconds without a heartbeat, live leases become failed/lost.
-Machine records offline for more than seven days are pruned once all their
-leases have confirmed cleanup. On return, the agent removes only containers
-labeled as belonging to its own machine UUID when the coordinator no longer recognizes their leases.
+heartbeat. Missed heartbeats do not fail existing leases: the coordinator
+retains them until their TTL or idle deadline, or an explicit release. Machine
+records offline for more than seven days are pruned once all their leases have
+confirmed cleanup. On return, the agent removes only containers labeled as
+belonging to its own machine UUID when the coordinator explicitly stops them,
+their confirmed deadline passes, or two successful heartbeat responses omit
+them. Each removal logs its reason.
 
 Both the agent and an in-container watchdog enforce the hard TTL and idle
 deadline. The watchdog keeps running when the agent exits or cannot contact the
@@ -287,7 +315,12 @@ Never manually reuse an agent state directory concurrently on two machines.
 ## Cache volumes and macOS runtimes
 
 The agent reuses machine-scoped named volumes for the pnpm store, npm cache,
-Go build cache, and Go module cache. Existing `cache.volumes` configuration
+Go build cache, Go module cache, pip cache, downloaded test browsers
+(`~/.cache/ms-playwright`), and a general tool cache (`~/.cache/crabbox-tools`)
+where client tooling can keep large content-addressed artifacts between leases.
+Every lease on the machine can write to these volumes, so tooling must verify
+what it reads from the tool cache, for example by SHA-256. Existing
+`cache.volumes` configuration
 customizes these paths; names remain scoped to the machine. Use
 `--no-cache-volumes` to disable or `crabbox serve cache prune` while the agent is
 stopped to remove its cache volumes and local prepared images that are not

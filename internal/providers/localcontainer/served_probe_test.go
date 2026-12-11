@@ -22,6 +22,13 @@ func TestServedNodeReadinessExecutesProbe(t *testing.T) {
 		name        string
 		nodeVersion string
 		nodeFails   bool
+		noJQ        bool
+		noRust      bool
+		noOpenSSL   bool
+		brokenRust  bool
+		noGo        bool
+		noVenv      bool
+		pnpmVersion string
 		apt         bool
 		want        string
 	}{
@@ -30,6 +37,13 @@ func TestServedNodeReadinessExecutesProbe(t *testing.T) {
 		{name: "newer", nodeVersion: "v25.0.0", apt: true, want: "prepare"},
 		{name: "missing", apt: true, want: "prepare"},
 		{name: "broken", nodeVersion: servedNodeVersion, nodeFails: true, apt: true, want: "prepare"},
+		{name: "v3 image without jq", nodeVersion: servedNodeVersion, noJQ: true, apt: true, want: "prepare"},
+		{name: "missing rust", nodeVersion: servedNodeVersion, noRust: true, apt: true, want: "prepare"},
+		{name: "missing openssl headers", nodeVersion: servedNodeVersion, noOpenSSL: true, apt: true, want: "prepare"},
+		{name: "broken rust", nodeVersion: servedNodeVersion, brokenRust: true, apt: true, want: "prepare"},
+		{name: "v4 image without go", nodeVersion: servedNodeVersion, noGo: true, apt: true, want: "prepare"},
+		{name: "python without venv", nodeVersion: servedNodeVersion, noVenv: true, apt: true, want: "prepare"},
+		{name: "other pnpm", nodeVersion: servedNodeVersion, pnpmVersion: "9.0.0", apt: true, want: "prepare"},
 		{name: "unsupported package manager", nodeVersion: "v22.0.0", want: "skip"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -40,9 +54,32 @@ func TestServedNodeReadinessExecutesProbe(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			for _, tool := range []string{"sshd", "git", "rsync", "curl", "sudo", "python3", "npm"} {
-				writeTool(tool, "exit 0")
+			for _, tool := range []string{"sshd", "git", "rsync", "curl", "sudo", "python3", "npm", "cc", "make", "pkg-config", "xz", "unzip", "jq", "cargo", "rustc", "go", "pip3", "pytest"} {
+				if tc.noJQ && tool == "jq" {
+					continue
+				}
+				if tc.noGo && tool == "go" {
+					continue
+				}
+				if tc.noRust && (tool == "cargo" || tool == "rustc") {
+					continue
+				}
+				switch {
+				case tool == "pkg-config" && tc.noOpenSSL:
+					writeTool(tool, "exit 1")
+				case (tool == "cargo" || tool == "rustc") && tc.brokenRust:
+					writeTool(tool, "exit 1")
+				case tool == "python3" && tc.noVenv:
+					writeTool(tool, "exit 1")
+				default:
+					writeTool(tool, "exit 0")
+				}
 			}
+			pnpmVersion := tc.pnpmVersion
+			if pnpmVersion == "" {
+				pnpmVersion = servedPnpmVersion
+			}
+			writeTool("pnpm", fmt.Sprintf("printf '%%s\\n' '%s'", pnpmVersion))
 			if tc.apt {
 				writeTool("apt-get", "exit 91") // Installation must never run in this fixture.
 			}

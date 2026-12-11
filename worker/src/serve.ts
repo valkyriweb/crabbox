@@ -9,13 +9,13 @@ import { requestOrg } from "./org-identity";
 import { publicLeaseRecord } from "./org-records";
 import { serveRelayBackend } from "./serve-relay";
 import { ServeRelayControl } from "./serve-relay-control";
+import { isHostRelayRequest } from "./ssh-host-relay";
 import type { Env, LeaseRecord, LeaseRequest, CreateAttemptRecord } from "./types";
 import { usageSummary, type UsageGroup } from "./usage";
 
 export const serveBodyLimit = 32 * 1024;
 const machinePrefix = "serve-machine:";
 const onlineMS = 30_000;
-const lostMS = 90_000;
 const pruneMS = 7 * 24 * 60 * 60 * 1000;
 const maxMachines = 64;
 const maxLeases = 32;
@@ -297,7 +297,7 @@ export function serveSize(
   if (!cpus) throw new ServeError("invalid_serve_class");
   return { cpus, memoryMB: cpus * 2048 };
 }
-async function hostKeyFingerprint(key: string): Promise<string> {
+export async function hostKeyFingerprint(key: string): Promise<string> {
   try {
     const encoded = key.split(/\s+/)[1]!;
     const bytes = Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0));
@@ -427,7 +427,7 @@ export class ServeCoordinator {
   async route(r: Request, parts: string[]): Promise<Response> {
     try {
       const disabled = serveDisabledResponse(this.env, requestOwner(r));
-      if (disabled)
+      if (disabled && !(await isHostRelayRequest(this.runtime.storage, parts)))
         return parts[2] === "relay" || parts[4] === "relay"
           ? json({ error: "serve_relay_not_allowed" }, { status: 403 })
           : disabled;
@@ -526,7 +526,7 @@ export class ServeCoordinator {
       // oxlint-disable eslint/no-await-in-loop -- serialize rollup increments for leases on the same machine and month.
       for (const l of records) {
         const before = JSON.stringify(l);
-        this.expire(l, old ?? m, now);
+        this.expire(l, now);
         if (live(l) && l.state === "active") {
           l.sshJump = jumpForMachine(m, this.env);
         }
@@ -569,7 +569,7 @@ export class ServeCoordinator {
       state: l.state,
     };
   }
-  private expire(l: LeaseRecord, m: ServeMachine, now: number) {
+  private expire(l: LeaseRecord, now: number) {
     if (!live(l)) return;
     l.leasePolicy = { ...resolveLeasePolicy(this.env, l.owner, l.org), runtimeExtension: true };
     l.expiresAt = new Date(
@@ -578,10 +578,7 @@ export class ServeCoordinator {
         Date.parse(l.createdAt) + Math.min(l.ttlSeconds, l.leasePolicy.maxTTLSeconds) * 1000,
       ),
     ).toISOString();
-    if (now - m.lastHeartbeat >= lostMS) {
-      l.state = "failed";
-      l.failureError = "serve_machine_lost";
-    } else if (Math.min(Date.parse(l.expiresAt), idleDeadline(l)) <= now) {
+    if (Math.min(Date.parse(l.expiresAt), idleDeadline(l)) <= now) {
       l.state = "expired";
       l.failureError = "serve deadline elapsed";
     } else return;
@@ -612,15 +609,11 @@ export class ServeCoordinator {
         const records = await this.records(s, m);
         for (const l of records) {
           const before = JSON.stringify(l);
-          this.expire(l, m, now);
+          this.expire(l, now);
           if (!live(l)) await new ServeRelayControl(this.env).closeLease(l);
           if (JSON.stringify(l) !== before) await putLeaseRecord(s, l);
           if (live(l)) {
-            const deadline = Math.min(
-              m.lastHeartbeat + lostMS,
-              Date.parse(l.expiresAt),
-              idleDeadline(l),
-            );
+            const deadline = Math.min(Date.parse(l.expiresAt), idleDeadline(l));
             next = next === undefined ? deadline : Math.min(next, deadline);
           }
         }
@@ -879,7 +872,7 @@ export class ServeCoordinator {
         throw new ServeError("not_found", 404);
       const m = await s.get<ServeMachine>(machinePrefix + l.serve!.machineID);
       if (!m || !this.owned(m, r)) throw new ServeError("not_found", 404);
-      this.expire(l, m, Date.now());
+      this.expire(l, Date.now());
       if (!live(l)) {
         await new ServeRelayControl(this.env).closeLease(l);
         await putLeaseRecord(s, l);

@@ -50,19 +50,19 @@ test("connector lifecycle gate stays hermetic: no secret references anywhere", (
 test("matrix rows do not fail fast and are time-bounded", () => {
   assert.match(workflow, /fail-fast:\s*false/);
   assert.match(workflow, /timeout-minutes: \$\{\{ matrix\.timeout-minutes \|\| 15 \}\}/);
-  const localContainer = workflow.match(
-    /- name: local-container\n([\s\S]*?)(?=\n {10}- name:)/,
-  )?.[1];
-  assert.ok(localContainer, "local-container row exists");
-  assert.match(localContainer, /timeout-minutes: 40/);
-  assert.equal((workflow.match(/^ {12}timeout-minutes:/gm) ?? []).length, 1);
+  const overrides = [...workflow.matchAll(/^ {10}- name: ([^\n]+)\n((?: {12}[^\n]*\n)*)/gm)]
+    .flatMap(([, row, settings]) => [...settings.matchAll(/^ {12}timeout-minutes: (\d+)$/gm)]
+      .map(([, minutes]) => [row, Number(minutes)]));
+  assert.deepEqual(Object.fromEntries(overrides), { "local-container": 40, "apple-vm": 30 });
+  assert.equal(overrides.length, 2);
 });
 
 test("SSH localhost asserts amd64 only on its hosted x64 lifecycle row", () => {
   const rows = [...workflow.matchAll(/^ {10}- name: ssh-localhost\n((?: {12}[^\n]*\n)*)/gm)];
   assert.equal(rows.length, 1, "keep one existing SSH localhost row");
   const row = rows[0][1];
-  assert.match(row, /^ {12}runner: ubuntu-latest$/m);
+  // GitHub-hosted x64 Ubuntu; pinned while ubuntu-latest (26.04) resets the smoke's SSH.
+  assert.match(row, /^ {12}runner: ubuntu-(?:latest|\d+\.\d+)$/m);
   assert.match(row, /^ {12}build-cli: true$/m);
   assert.match(
     row,

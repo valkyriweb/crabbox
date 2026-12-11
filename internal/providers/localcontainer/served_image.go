@@ -7,14 +7,106 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// v2 adds the pinned Node.js toolchain; the bump invalidates v1 prepared images.
-const servedPreparationRecipe = "v2"
+// v2 adds the pinned Node.js toolchain; v3 adds the C and Rust toolchains;
+// v4 adds jq; v5 adds Go, pip, venv, pytest, pnpm and the shared libraries
+// headless browsers need; v6 keeps the apt package lists so a lease can run
+// apt-get install without apt-get update first.
+// Each bump invalidates older prepared images.
+const servedPreparationRecipe = "v6"
+
+// servedToolchainPackages are installed only into prepared serve images, on
+// top of bootstrapPackages, so leases can build C, Rust and Go code, run Python
+// tests in a venv or with the distribution pytest, and process JSON with jq.
+// Go, pip and pytest come from the base distribution, not from a pinned release.
+const servedToolchainPackages = "build-essential pkg-config libssl-dev xz-utils unzip jq golang-go python3-pip python3-venv python3-pytest"
+
+// servedToolchainTools are the commands the readiness probe requires before it
+// treats a base image as already prepared; it also requires OpenSSL headers
+// (pkg-config openssl), working cargo/rustc, the pinned pnpm and a Python that
+// can create a venv.
+const servedToolchainTools = "cc make pkg-config xz unzip jq cargo rustc go pip3 pytest pnpm"
+
+// servedBrowserLibraries are the shared libraries and one metric-compatible
+// font family that headless Chromium needs. Browser binaries are not baked in:
+// they are large and tied to the version of the test framework a repository
+// pins, so a lease downloads them (a serve cache volume keeps them between
+// leases). The names are the pre-64-bit-time_t ones; the install script picks
+// the "t64" variant where the distribution renamed the package.
+const servedBrowserLibraries = "libasound2 libatk-bridge2.0-0 libatk1.0-0 libatspi2.0-0 libcairo2 libcups2 libdbus-1-3 libdrm2 libfontconfig1 libfreetype6 libgbm1 libglib2.0-0 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2 fonts-liberation"
+
+// servedBrowserLibrariesInstallScript installs servedBrowserLibraries. It runs
+// after apt-get update.
+const servedBrowserLibrariesInstallScript = `browser_packages=""
+for browser_package in ` + servedBrowserLibraries + `; do
+  if apt-cache show "${browser_package}t64" >/dev/null 2>&1; then browser_package="${browser_package}t64"; fi
+  browser_packages="$browser_packages $browser_package"
+done
+apt-get install -y --no-install-recommends $browser_packages`
+
+// servedPnpmVersion is the pinned pnpm release; the readiness probe and the
+// install script must agree on it. This line of pnpm is plain JavaScript, so
+// one tarball serves every architecture. A repository that pins another pnpm
+// in its packageManager field gets that version from pnpm itself.
+const servedPnpmVersion = "11.28.12"
+
+// servedPnpmInstallScript installs the pinned, SHA256-verified pnpm tarball
+// into the pinned Node.js prefix without running package scripts, and links it
+// into /usr/local/bin. It runs after servedNodeInstallScript. It is idempotent
+// and fails closed (set -eu).
+const servedPnpmInstallScript = `pnpm_version=` + servedPnpmVersion + `
+pnpm_sha256=d0c42f9232c9685056b432f8b07631bbabd245d40ede9a982919c7a7ada40aa7
+if [ "$(/opt/node/bin/pnpm --version 2>/dev/null || true)" != "$pnpm_version" ]; then
+  pnpm_tmp="$(mktemp -d)"
+  curl -fsSL --retry 3 -o "$pnpm_tmp/pnpm.tgz" "https://registry.npmjs.org/pnpm/-/pnpm-$pnpm_version.tgz"
+  echo "$pnpm_sha256  $pnpm_tmp/pnpm.tgz" | sha256sum -c -
+  npm_config_cache="$pnpm_tmp/cache" npm_config_update_notifier=false /opt/node/bin/npm install -g --prefix /opt/node --no-audit --no-fund --ignore-scripts "$pnpm_tmp/pnpm.tgz"
+  rm -rf "$pnpm_tmp"
+fi
+for pnpm_bin in pnpm pnpx; do ln -sf "/opt/node/bin/$pnpm_bin" "/usr/local/bin/$pnpm_bin"; done
+[ "$(/usr/local/bin/pnpm --version)" = "$pnpm_version" ]`
+
+// servedRustupVersion pins rustup-init; the stable toolchain it installs is
+// shared read-only under /opt/rust.
+const servedRustupVersion = "1.29.3"
+
+// servedRustInstallScript installs a pinned, SHA256-verified rustup-init and
+// the minimal stable toolchain under /opt/rust as root. The toolchain binaries
+// themselves (not rustup proxies) are linked into /usr/local/bin, so lease users
+// run cargo and rustc without RUSTUP_HOME and keep a per-user ~/.cargo for the
+// registry and build cache. The image environment is left unchanged. It is
+// idempotent and fails closed (set -eu).
+const servedRustInstallScript = `rustup_version=` + servedRustupVersion + `
+case "$(uname -m)" in
+  x86_64|amd64) rust_target=x86_64-unknown-linux-gnu; rustup_sha256=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55 ;;
+  aarch64|arm64) rust_target=aarch64-unknown-linux-gnu; rustup_sha256=9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282 ;;
+  *) echo "unsupported architecture for Rust: $(uname -m)" >&2; exit 1 ;;
+esac
+export RUSTUP_HOME=/opt/rust/rustup CARGO_HOME=/opt/rust/cargo
+if ! /opt/rust/cargo/bin/rustup which cargo >/dev/null 2>&1; then
+  rust_tmp="$(mktemp -d)"
+  curl -fsSL --retry 3 -o "$rust_tmp/rustup-init" "https://static.rust-lang.org/rustup/archive/$rustup_version/$rust_target/rustup-init"
+  echo "$rustup_sha256  $rust_tmp/rustup-init" | sha256sum -c -
+  chmod 0755 "$rust_tmp/rustup-init"
+  "$rust_tmp/rustup-init" -y --no-modify-path --profile minimal --default-toolchain stable
+  rm -rf "$rust_tmp"
+fi
+rust_bin="$(dirname "$(/opt/rust/cargo/bin/rustup which cargo)")"
+for rust_tool in cargo rustc rustdoc rustfmt; do
+  if [ -x "$rust_bin/$rust_tool" ]; then ln -sf "$rust_bin/$rust_tool" "/usr/local/bin/$rust_tool"; fi
+done
+ln -sf /opt/rust/cargo/bin/rustup /usr/local/bin/rustup
+rm -rf /opt/rust/cargo/registry /opt/rust/cargo/git
+chmod -R a+rX,go-w /opt/rust
+unset RUSTUP_HOME CARGO_HOME
+/usr/local/bin/cargo --version >/dev/null
+/usr/local/bin/rustc --version >/dev/null`
 
 // servedNodeVersion is the pinned Node.js release; the readiness probe and the
 // install script must agree on it.
@@ -68,7 +160,7 @@ func (r *ServedRuntime) inspectImage(ctx context.Context, ref string) (servedIma
 }
 
 func servedPreparedTag(baseID string) string {
-	sum := sha256.Sum256([]byte(baseID + "\n" + bootstrapPackages + "\n" + servedPreparationRecipe))
+	sum := sha256.Sum256([]byte(baseID + "\n" + bootstrapPackages + " " + servedToolchainPackages + "\n" + servedPreparationRecipe))
 	return fmt.Sprintf("crabbox-serve-prepared:%x", sum[:8])
 }
 
@@ -105,6 +197,26 @@ func (r *ServedRuntime) EnsureImage(ctx context.Context) error {
 	return nil
 }
 
+// servedPreparationRetryInterval is the pause between a failed preparation and
+// the next attempt.
+var servedPreparationRetryInterval = 10 * time.Minute
+
+// servedPreparationTimeout bounds one preparation attempt, including the
+// docker commit. Twenty minutes was too short under nested Docker in gVisor
+// (lue-dl360-worker-01): the install took about 12 minutes and the commit of
+// the ~2 GB layer was still running when the deadline killed it, every retry.
+// CRABBOX_SERVE_PREPARE_TIMEOUT (a Go duration, e.g. "90m") overrides it.
+var servedPreparationTimeout = 60 * time.Minute
+
+func servedPreparationDeadline() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("CRABBOX_SERVE_PREPARE_TIMEOUT")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d
+		}
+	}
+	return servedPreparationTimeout
+}
+
 // StartPreparation uses the agent lifetime, never a single lease's deadline.
 // Only one preparation runs per agent; image selection remains nonblocking.
 func (r *ServedRuntime) StartPreparation(ctx context.Context) {
@@ -119,7 +231,7 @@ func (r *ServedRuntime) StartPreparation(ctx context.Context) {
 	base, done := r.baseImage, r.preparationDone
 	r.imageMu.Unlock()
 	go func() {
-		bounded, cancel := context.WithTimeout(ctx, 10*time.Minute)
+		bounded, cancel := context.WithTimeout(ctx, servedPreparationDeadline())
 		defer cancel()
 		id, err := r.prepareImage(bounded, base)
 		if err != nil && r.b.rt.Stderr != nil {
@@ -132,7 +244,24 @@ func (r *ServedRuntime) StartPreparation(ctx context.Context) {
 		r.preparing = false
 		close(done)
 		r.imageMu.Unlock()
+		// A package mirror that was down at agent start must not leave the
+		// machine without its prepared image until the next agent restart.
+		if err != nil && ctx.Err() == nil {
+			time.AfterFunc(servedPreparationRetryInterval, func() { r.retryPreparation(ctx) })
+		}
 	}()
+}
+
+// retryPreparation runs after a failed preparation. It does nothing when the
+// agent stopped, the base image changed hands to a newer preparation, or
+// another path already produced the prepared image.
+func (r *ServedRuntime) retryPreparation(ctx context.Context) {
+	r.imageMu.RLock()
+	current := r.preparationCtx == ctx && r.preparedImageID == ""
+	r.imageMu.RUnlock()
+	if current {
+		r.StartPreparation(ctx)
+	}
 }
 
 func (r *ServedRuntime) WaitPreparation() {
@@ -161,7 +290,7 @@ func (r *ServedRuntime) cleanupPreparationContainer(name string) error {
 }
 
 func (r *ServedRuntime) prepareImage(ctx context.Context, base servedImage) (id string, err error) {
-	probe := "for tool in " + bootstrapTools + " node npm; do command -v \"$tool\" >/dev/null 2>&1 || { command -v apt-get >/dev/null 2>&1 && { echo prepare; exit 0; }; echo skip; exit 0; }; done; [ \"$(node --version 2>/dev/null)\" = \"" + servedNodeVersion + "\" ] || { command -v apt-get >/dev/null 2>&1 && { echo prepare; exit 0; }; echo skip; exit 0; }; echo ready"
+	probe := "for tool in " + bootstrapTools + " " + servedToolchainTools + " node npm; do command -v \"$tool\" >/dev/null 2>&1 || { command -v apt-get >/dev/null 2>&1 && { echo prepare; exit 0; }; echo skip; exit 0; }; done; [ \"$(node --version 2>/dev/null)\" = \"" + servedNodeVersion + "\" ] || { command -v apt-get >/dev/null 2>&1 && { echo prepare; exit 0; }; echo skip; exit 0; }; { pkg-config --exists openssl && cargo --version && rustc --version && python3 -c 'import ensurepip, venv'; } >/dev/null 2>&1 || { command -v apt-get >/dev/null 2>&1 && { echo prepare; exit 0; }; echo skip; exit 0; }; [ \"$(pnpm --version 2>/dev/null)\" = \"" + servedPnpmVersion + "\" ] || { command -v apt-get >/dev/null 2>&1 && { echo prepare; exit 0; }; echo skip; exit 0; }; echo ready"
 	probeName := "crabbox-serve-probe-" + strings.ToLower(rand.Text())
 	result, err := r.b.docker(ctx, []string{"run", "--rm", "--name", probeName, "--entrypoint", "/bin/sh", base.ID, "-c", probe}, nil, r.b.rt.Stderr)
 	if err != nil {
@@ -214,7 +343,7 @@ func (r *ServedRuntime) prepareImage(ctx context.Context, base servedImage) (id 
 	if len(base.Config.Entrypoint) == 0 {
 		args = append(args, "/bin/sh")
 	}
-	script := "set -eu; export DEBIAN_FRONTEND=noninteractive; apt-get update; apt-get install -y --no-install-recommends " + bootstrapPackages + "; " + servedNodeInstallScript + "; rm -f /etc/ssh/ssh_host_*; rm -rf /var/lib/apt/lists/*"
+	script := "set -eu; export DEBIAN_FRONTEND=noninteractive; apt-get update; apt-get install -y --no-install-recommends " + bootstrapPackages + " " + servedToolchainPackages + "\n" + servedBrowserLibrariesInstallScript + "\n" + servedNodeInstallScript + "\n" + servedPnpmInstallScript + "\n" + servedRustInstallScript + "\nrm -f /etc/ssh/ssh_host_*; apt-get clean"
 	args = append(args, "-c", script)
 	if _, err := r.b.docker(ctx, args, r.b.rt.Stderr, r.b.rt.Stderr); err != nil {
 		return "", err

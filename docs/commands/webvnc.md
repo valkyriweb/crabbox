@@ -341,9 +341,12 @@ provider/target/network flags. Running `status` with `--network public` or
 `--network tailscale` carries that same network selection into the printed
 fallback.
 
-For password-authenticated VNC sessions, `--open` hands credentials to the
-browser without printing them. An ARD relay keeps the account credential
-server-side, including when it connects to a coordinator portal.
+For password-authenticated coordinator sessions, `--open` uses a browser handoff
+without printing credentials. The direct SSH viewer instead prompts for the
+password in noVNC; its URL never includes the password. If needed, run
+`webvnc status` with the same lease and local port and set
+`--redact-credentials=false` in a private terminal. An ARD relay keeps the account
+credential server-side, including when it connects to a coordinator portal.
 Credential-free viewer URLs and recovery commands remain visible. For a manual
 coordinator credential handoff in a private terminal, explicitly pass
 `--redact-credentials=false`; treat that output as a reusable secret while the
@@ -506,8 +509,9 @@ If WebVNC remains unreliable, use the exact native fallback command printed by
 
 VNC authentication fails
 
-For password-authenticated VNC sessions, retry with `--open` so Crabbox can mint
-a fresh one-use browser handoff. If manual entry is required, run the
+For password-authenticated coordinator sessions, retry with `--open` so Crabbox
+can mint a fresh one-use browser handoff. For a direct SSH viewer, enter the
+password in the noVNC prompt. If manual entry is required, run the
 command in a private terminal with `--redact-credentials=false`; avoid copying
 that output into logs, issues, or chat. For a macOS ARD relay, verify the
 configured account and approved password environment variable, then run

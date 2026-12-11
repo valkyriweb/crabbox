@@ -49,6 +49,30 @@ type machine struct {
 	Leases         []leaseView       `json:"leases"`
 }
 
+// machineListing is a machine as "serve machines --json" prints it. The
+// allocation figures are the broker's own; an older broker sends none.
+type machineListing struct {
+	machine
+	Online          bool `json:"online"`
+	FreeCPUs        *int `json:"freeCPUs,omitempty"`
+	AllocatedCPUs   *int `json:"allocatedCPUs,omitempty"`
+	AllocatedLeases *int `json:"allocatedLeases,omitempty"`
+}
+
+// machineAvailabilityText says whether a listed machine can take a lease now.
+// A machine that stopped sending heartbeats, or that is draining, gets no
+// lease, whatever availability it last reported.
+func machineAvailabilityText(m machine) string {
+	switch {
+	case !m.Online:
+		return "offline"
+	case m.Draining:
+		return "draining"
+	default:
+		return availabilityText(m.Availability)
+	}
+}
+
 type machineUsage struct {
 	Month          string `json:"month"`
 	Leases         int    `json:"leases"`
@@ -110,6 +134,7 @@ type agent struct {
 	relayMu                 sync.Mutex
 	relays                  map[string]bool
 	lastHeartbeatReturned   time.Time
+	missingAssignments      map[string]int
 	opts                    options
 	state                   localState
 	coord                   *core.CoordinatorClient
@@ -253,21 +278,24 @@ func (Provider) RunAgent(ctx context.Context, cfg core.Config, rt core.Runtime, 
 		}
 	}
 	if command == "machines" {
-		var result struct {
-			Machines []machine `json:"machines"`
-		}
-		if err := coord.AgentRequest(ctx, "GET", "/v1/serve/machines", nil, &result); err != nil {
+		// The heartbeat type omits a false "online"; a listing must state it.
+		listing := struct {
+			Machines []machineListing `json:"machines"`
+		}{Machines: []machineListing{}}
+		if err := coord.AgentRequest(ctx, "GET", "/v1/serve/machines", nil, &listing); err != nil {
 			return err
 		}
 		if *jsonOutput {
-			return json.NewEncoder(rt.Stdout).Encode(result)
+			return json.NewEncoder(rt.Stdout).Encode(listing)
 		}
-		for _, m := range result.Machines {
+		for _, listed := range listing.Machines {
+			m := listed.machine
+			m.Online = listed.Online
 			usage := ""
 			if m.Usage != nil {
 				usage = fmt.Sprintf(" month=%s served=%d runtime=%s cpu-hours=%.2f", m.Usage.Month, m.Usage.Leases, time.Duration(m.Usage.RuntimeSeconds)*time.Second, float64(m.Usage.CPUSeconds)/3600)
 			}
-			fmt.Fprintf(rt.Stdout, "%s %s online=%t cpus=%d memoryMB=%d availability=%s%s\n", m.MachineID, m.Name, m.Online, m.CPUs, m.MemoryMB, availabilityText(m.Availability), usage)
+			fmt.Fprintf(rt.Stdout, "%s %s online=%t cpus=%d memoryMB=%d availability=%s%s\n", m.MachineID, m.Name, m.Online, m.CPUs, m.MemoryMB, machineAvailabilityText(m), usage)
 		}
 		return nil
 	}
@@ -412,9 +440,26 @@ func parseMemory(s string) (int, error) {
 	}
 	return n * factor, nil
 }
+
+// defaultCacheVolumes are the per-machine caches a lease gets when the
+// operator configures none. "tools" is for client tooling that keeps large,
+// content-addressed artifacts between leases; every lease on the machine can
+// write to it, so a reader must verify what it reads (for example by SHA-256).
+func defaultCacheVolumes() []core.CacheVolumeConfig {
+	return []core.CacheVolumeConfig{
+		{Key: "pnpm", Path: "/home/crabbox/.local/share/pnpm/store"},
+		{Key: "npm", Path: "/home/crabbox/.npm"},
+		{Key: "go-build", Path: "/home/crabbox/.cache/go-build"},
+		{Key: "go-mod", Path: "/home/crabbox/go/pkg/mod"},
+		{Key: "pip", Path: "/home/crabbox/.cache/pip"},
+		{Key: "browsers", Path: "/home/crabbox/.cache/ms-playwright"},
+		{Key: "tools", Path: "/home/crabbox/.cache/crabbox-tools"},
+	}
+}
+
 func cacheVolumes(id string, configured []core.CacheVolumeConfig) []core.CacheVolumeConfig {
 	if len(configured) == 0 {
-		configured = []core.CacheVolumeConfig{{Key: "pnpm", Path: "/home/crabbox/.local/share/pnpm/store"}, {Key: "npm", Path: "/home/crabbox/.npm"}, {Key: "go-build", Path: "/home/crabbox/.cache/go-build"}, {Key: "go-mod", Path: "/home/crabbox/go/pkg/mod"}}
+		configured = defaultCacheVolumes()
 	}
 	result := append([]core.CacheVolumeConfig(nil), configured...)
 	for i := range result {
@@ -505,13 +550,6 @@ func (a *agent) poll(ctx context.Context) error {
 	}
 	a.state.Machine.Leases = []leaseView{}
 	for _, c := range containers {
-		l, ok := a.state.Assignments[c.LeaseID]
-		if ok && !deadline(l).After(time.Now()) {
-			if err := a.containers.Remove(bounded, c, a.state.Machine.MachineID); err != nil {
-				return err
-			}
-			continue
-		}
 		a.state.Machine.Leases = append(a.state.Machine.Leases, leaseView{ID: c.LeaseID, State: "running"})
 	}
 	containers, err = a.ownedContainers(bounded)
@@ -537,8 +575,25 @@ func (a *agent) poll(ctx context.Context) error {
 		}
 		active[l.ID] = l
 	}
+	stopped := make(map[string]bool, len(response.Stop))
 	for _, id := range response.Stop {
+		stopped[id] = true
 		delete(active, id)
+	}
+	if a.missingAssignments == nil {
+		a.missingAssignments = make(map[string]int)
+	}
+	for _, c := range containers {
+		if _, ok := active[c.LeaseID]; ok || stopped[c.LeaseID] {
+			delete(a.missingAssignments, c.LeaseID)
+			continue
+		}
+		a.missingAssignments[c.LeaseID]++
+		if a.missingAssignments[c.LeaseID] == 1 {
+			if previous, ok := a.state.Assignments[c.LeaseID]; ok && deadline(previous).After(time.Now()) {
+				active[c.LeaseID] = previous
+			}
+		}
 	}
 	a.state.Assignments = active
 	a.updateFrontDoor(containers)
@@ -553,10 +608,24 @@ func (a *agent) poll(ctx context.Context) error {
 	present := map[string]localcontainer.ServedContainer{}
 	for _, c := range containers {
 		l, ok := active[c.LeaseID]
-		if !ok || !deadline(l).After(time.Now()) {
-			if err := a.containers.Remove(bounded, c, a.state.Machine.MachineID); err != nil {
+		switch {
+		case stopped[c.LeaseID]:
+			if err := a.removeContainer(bounded, c, "stop"); err != nil {
 				return err
 			}
+			continue
+		case ok && !deadline(l).After(time.Now()):
+			if err := a.removeContainer(bounded, c, "deadline passed: "+deadline(l).Format(time.RFC3339Nano)); err != nil {
+				return err
+			}
+			continue
+		case !ok && a.missingAssignments[c.LeaseID] >= 2:
+			if err := a.removeContainer(bounded, c, "missing from active after grace"); err != nil {
+				return err
+			}
+			delete(a.missingAssignments, c.LeaseID)
+			continue
+		case !ok:
 			continue
 		}
 		present[c.LeaseID] = c
@@ -612,6 +681,15 @@ func (a *agent) poll(ctx context.Context) error {
 	}
 	return nil
 }
+func (a *agent) removeContainer(ctx context.Context, c localcontainer.ServedContainer, reason string) error {
+	out := a.rt.Stderr
+	if out == nil {
+		out = os.Stderr
+	}
+	fmt.Fprintf(out, "serve heartbeat: removing container %s lease %s: %s\n", c.ID, c.LeaseID, reason)
+	return a.containers.Remove(ctx, c, a.state.Machine.MachineID)
+}
+
 func (a *agent) failed(ctx context.Context, id, reason string) {
 	if len(reason) > 1024 {
 		reason = reason[:1024]
@@ -632,7 +710,7 @@ func (a *agent) shutdown() error {
 	a.state.Machine.Leases = []leaseView{}
 	if a.opts.drain {
 		for _, c := range containers {
-			if err := a.containers.Remove(ctx, c, a.state.Machine.MachineID); err != nil {
+			if err := a.removeContainer(ctx, c, "stop: drain on exit"); err != nil {
 				return err
 			}
 		}

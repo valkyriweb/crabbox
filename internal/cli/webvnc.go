@@ -748,7 +748,7 @@ func (a App) webVNCDaemonStart(ctx context.Context, args []string) error {
 		if *controllerOwned {
 			server, resolvedTarget, leaseID, err = a.resolveNetworkLeaseTargetReadOnly(ctx, cfg, *id, expectedIdentity.Identity)
 		} else {
-			server, resolvedTarget, leaseID, err = a.resolveNetworkLeaseTargetForRepo(ctx, cfg, *id, false, *reclaim)
+			server, resolvedTarget, leaseID, err = a.resolveNetworkLeaseTargetForRepo(ctx, cfg, *id, true, *reclaim)
 		}
 		if err != nil {
 			return err
@@ -806,9 +806,11 @@ func (w webVNCRedactingWriter) Write(data []byte) (int, error) {
 		trimmed := strings.TrimSpace(line)
 		for _, prefix := range []string{"password:", "username:", "webvnc:", "opened:"} {
 			if strings.HasPrefix(trimmed, prefix) {
-				if (prefix == "webvnc:" || prefix == "opened:") &&
-					!webVNCOutputIsURL(strings.TrimSpace(strings.TrimPrefix(trimmed, prefix))) {
-					break
+				if prefix == "webvnc:" || prefix == "opened:" {
+					value := strings.TrimSpace(strings.TrimPrefix(trimmed, prefix))
+					if !webVNCOutputURLNeedsRedaction(value) {
+						break
+					}
 				}
 				ending := ""
 				if strings.HasSuffix(line, "\n") {
@@ -826,9 +828,13 @@ func (w webVNCRedactingWriter) Write(data []byte) (int, error) {
 	return len(data), nil
 }
 
-func webVNCOutputIsURL(value string) bool {
-	parsed, err := url.Parse(strings.TrimSpace(value))
-	return err == nil && parsed.IsAbs() && parsed.Host != ""
+func webVNCOutputURLNeedsRedaction(value string) bool {
+	parsed, err := url.Parse(value)
+	if err != nil || !parsed.IsAbs() || parsed.Host == "" {
+		return false
+	}
+	port, err := strconv.Atoi(parsed.Port())
+	return err != nil || port < 1 || port > 65535 || value != directSSHWebVNCURL(strconv.Itoa(port))
 }
 
 func webVNCPortalCredentials(target SSHTarget, endpoint vncEndpoint, username, password string) (string, string) {
@@ -1015,7 +1021,7 @@ func (a App) webVNCStatusCommand(ctx context.Context, args []string) error {
 	if expectedIdentity.set {
 		server, target, leaseID, err = a.resolveNetworkLeaseTargetReadOnly(ctx, cfg, *id, expectedIdentity.Identity)
 	} else {
-		server, target, leaseID, err = a.resolveNetworkLeaseTarget(ctx, cfg, *id, false)
+		server, target, leaseID, err = a.resolveNetworkLeaseTarget(ctx, cfg, *id, true)
 	}
 	if err != nil {
 		return err
@@ -1160,7 +1166,7 @@ func (a App) webVNCResetCommand(ctx context.Context, args []string) error {
 	if !useCoordinator || !coord.hasConfiguredAuth() {
 		return Exit(2, "webvnc reset requires a configured coordinator login; run crabbox login --url <broker-url> first")
 	}
-	server, target, leaseID, err := a.resolveNetworkLeaseTarget(ctx, cfg, *id, false)
+	server, target, leaseID, err := a.resolveNetworkLeaseTarget(ctx, cfg, *id, true)
 	if err != nil {
 		return err
 	}
@@ -3239,7 +3245,7 @@ func (a App) resolveWebVNCLeaseTarget(ctx context.Context, cfg Config, id string
 	if noProviderSideEffects {
 		server, target, leaseID, err = a.resolveNetworkLeaseTargetReadOnly(ctx, cfg, id, expected.Identity)
 	} else {
-		server, target, leaseID, err = a.resolveNetworkLeaseTargetForRepo(ctx, cfg, id, false, reclaim)
+		server, target, leaseID, err = a.resolveNetworkLeaseTargetForRepo(ctx, cfg, id, true, reclaim)
 	}
 	if err != nil {
 		return Server{}, SSHTarget{}, "", err
@@ -3403,15 +3409,15 @@ func (a App) directSSHWebVNC(ctx context.Context, cfg Config, id, localPort stri
 	if err := verifyVNCForegroundTunnelListener(tunnel, tunnelPort); err != nil {
 		return Exit(5, "verify direct SSH WebVNC tunnel after authentication: %v", err)
 	}
-	viewerURL := directSSHWebVNCURL(localPort, password)
 	fmt.Fprintln(a.Stdout, "bridge: connected; keep this process running while using WebVNC")
-	fmt.Fprintf(a.Stdout, "webvnc: %s\n", viewerURL)
-	fmt.Fprintf(a.Stdout, "password: %s\n", password)
+	var opener func(string) error
 	if openViewer {
-		if err := openLocalURLWithEnvironment(viewerURL, target.ChildEnvDenylist...); err != nil {
-			return err
+		opener = func(viewerURL string) error {
+			return openLocalURLWithEnvironment(viewerURL, target.ChildEnvDenylist...)
 		}
-		fmt.Fprintf(a.Stdout, "opened: %s\n", viewerURL)
+	}
+	if err := writeDirectSSHWebVNCViewer(a.Stdout, localPort, password, opener); err != nil {
+		return err
 	}
 	select {
 	case <-ctx.Done():
@@ -3506,7 +3512,7 @@ func (a App) directSSHWebVNCStatus(ctx context.Context, cfg Config, id, localPor
 	if expected.set {
 		server, target, leaseID, err = a.resolveNetworkLeaseTargetReadOnly(ctx, cfg, id, expected.Identity)
 	} else {
-		server, target, leaseID, err = a.resolveNetworkLeaseTarget(ctx, cfg, id, false)
+		server, target, leaseID, err = a.resolveNetworkLeaseTarget(ctx, cfg, id, true)
 	}
 	if err != nil {
 		return err
@@ -3597,8 +3603,9 @@ func (a App) directSSHWebVNCStatus(ctx context.Context, cfg Config, id, localPor
 		fmt.Fprintln(a.Stdout, "ssh tunnel: unavailable (remote WebVNC stopped)")
 	}
 	if authenticated {
-		fmt.Fprintf(a.Stdout, "webvnc: %s\n", directSSHWebVNCURL(localPort, password))
-		fmt.Fprintf(a.Stdout, "password: %s\n", password)
+		if err := writeDirectSSHWebVNCViewer(a.Stdout, localPort, password, nil); err != nil {
+			return err
+		}
 	}
 	fmt.Fprintf(a.Stdout, "fallback: %s\n", nativeVNCOpenCommand(cfg, target, leaseID))
 	return nil
@@ -3625,7 +3632,7 @@ func verifyDirectSSHWebVNCListenerOwner(localPort string, expectedPID int) error
 }
 
 func (a App) directSSHWebVNCReset(ctx context.Context, cfg Config, id string, openViewer, takeControl bool) error {
-	server, target, leaseID, err := a.resolveNetworkLeaseTarget(ctx, cfg, id, false)
+	server, target, leaseID, err := a.resolveNetworkLeaseTarget(ctx, cfg, id, true)
 	if err != nil {
 		return err
 	}
@@ -3650,7 +3657,20 @@ func (a App) directSSHWebVNCReset(ctx context.Context, cfg Config, id string, op
 	return nil
 }
 
-func directSSHWebVNCURL(localPort, password string) string {
+func writeDirectSSHWebVNCViewer(out io.Writer, localPort, password string, opener func(string) error) error {
+	viewerURL := directSSHWebVNCURL(localPort)
+	fmt.Fprintf(out, "webvnc: %s\n", viewerURL)
+	fmt.Fprintf(out, "password: %s\n", password)
+	if opener != nil {
+		if err := opener(viewerURL); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "opened: %s\n", viewerURL)
+	}
+	return nil
+}
+
+func directSSHWebVNCURL(localPort string) string {
 	values := url.Values{}
 	values.Set("host", "127.0.0.1")
 	values.Set("port", localPort)
@@ -3661,9 +3681,6 @@ func directSSHWebVNCURL(localPort, password string) string {
 	values.Set("resize", "scale")
 	values.Set("compression", "0")
 	values.Set("quality", "6")
-	if strings.TrimSpace(password) != "" {
-		values.Set("password", strings.TrimSpace(password))
-	}
 	return "http://127.0.0.1:" + localPort + "/vnc.html?" + values.Encode()
 }
 
