@@ -2012,7 +2012,7 @@ func (b *backend) createContainerWithOptions(ctx context.Context, cfg core.Confi
 		args = append(args, "-v", vol)
 	}
 	if served != nil {
-		script := servedWatchdog + "\n" + containerBootstrapScript(servedNodeInstallScript)
+		script := servedWatchdog + "\n" + containerBootstrapScript(servedNodeInstallScript+"\n"+servedHostKeyGenerateScript)
 		runtimeImage := cfg.LocalContainer.Image
 		if served.runtimeImage != "" {
 			runtimeImage = served.runtimeImage
@@ -3449,9 +3449,97 @@ home_dir="$(getent passwd "$user" | cut -d: -f6)"
 if [ -z "$home_dir" ]; then
   home_dir="/home/$user"
 fi
-# Named cache mounts can create the home before useradd runs.
+# Named cache mounts can create the home and intermediate parent directories
+# before useradd runs. Repair ownership inside the managed home (including
+# non-cache siblings under cache ancestors) in one process with bounded open
+# descriptors, without following symlinks or descending into mounted caches.
 if [ "${CRABBOX_MANAGED_HOME:-0}" = "1" ]; then
-  chown -R "$user" "$home_dir"
+  python3 - "$home_dir" "$(id -u "$user")" <<'PY'
+import errno, os, re, stat, sys
+
+home = os.path.normpath(sys.argv[1])
+home_real = os.path.realpath(home)
+uid = int(sys.argv[2])
+raw_caches = {
+    os.path.normpath(v)
+    for k, v in os.environ.items()
+    if re.fullmatch(r"CRABBOX_CACHE_VOLUME_PATH_[0-9]+", k) and v
+}
+caches = raw_caches | {os.path.realpath(p) for p in raw_caches}
+cache_ids = set()
+for p in caches:
+    try:
+        st = os.stat(p)
+        cache_ids.add((st.st_dev, st.st_ino))
+    except OSError:
+        pass
+
+def open_rel_dir(root_fd, parts):
+    cur_fd = os.dup(root_fd)
+    for part in parts:
+        try:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+        except OSError:
+            os.close(cur_fd)
+            raise
+        os.close(cur_fd)
+        cur_fd = next_fd
+    return cur_fd
+
+def inside_cache(path):
+    return any(path == c or path.startswith("/" if c == "/" else c + "/") for c in caches)
+
+if not inside_cache(home) and not inside_cache(home_real):
+    try:
+        root_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK, errno.ENOTDIR):
+            os.chown(home, uid, -1, follow_symlinks=False)
+            root_fd = None
+        else:
+            raise
+    if root_fd is not None:
+        try:
+            root_st = os.fstat(root_fd)
+            stack = [] if (root_st.st_dev, root_st.st_ino) in cache_ids else [((), home)]
+            while stack:
+                parts, rel_path = stack.pop()
+                if rel_path in caches:
+                    continue
+                try:
+                    cur_fd = open_rel_dir(root_fd, parts)
+                except OSError as exc:
+                    if parts and exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                        continue
+                    raise
+                try:
+                    cur_st = os.fstat(cur_fd)
+                    if (cur_st.st_dev, cur_st.st_ino) in cache_ids:
+                        continue
+                    os.fchown(cur_fd, uid, -1)
+                    with os.scandir(cur_fd) as it:
+                        for entry in it:
+                            child_path = os.path.normpath(os.path.join(rel_path, entry.name))
+                            if child_path in caches:
+                                continue
+                            try:
+                                st = os.lstat(entry.name, dir_fd=cur_fd)
+                            except FileNotFoundError:
+                                continue
+                            if (st.st_dev, st.st_ino) in cache_ids:
+                                continue
+                            if stat.S_ISDIR(st.st_mode):
+                                stack.append((parts + (entry.name,), child_path))
+                            else:
+                                try:
+                                    os.chown(entry.name, uid, -1, dir_fd=cur_fd, follow_symlinks=False)
+                                except FileNotFoundError:
+                                    continue
+                finally:
+                    os.close(cur_fd)
+        finally:
+            os.close(root_fd)
+PY
 fi
 if [ "${CRABBOX_DOCKER_SOCKET:-0}" = "1" ] && [ -S /var/run/docker.sock ]; then
   socket_gid="$(stat -c '%g' /var/run/docker.sock 2>/dev/null || true)"
@@ -3531,12 +3619,397 @@ if data:
 path.write_bytes(data + block)
 PY
 chown "$user" "$login_profile"
-chown -R "$user" /var/cache/crabbox
-env | sed -n 's/^CRABBOX_CACHE_VOLUME_PATH_[0-9][0-9]*=//p' | while IFS= read -r cache_path; do
-  [ -n "$cache_path" ] || continue
-  mkdir -p "$cache_path"
-  chown -R "$user" "$cache_path"
-done
+# Repair /var/cache/crabbox without descending into mounted shared cache volumes,
+# then initialize each named cache volume once per target UID (for fresh or
+# image-seeded volumes). Skipping repeated full-tree walks avoids I/O contention
+# and races against live concurrent leases; post-init root-owned writes inside an
+# already-initialized shared cache are intentionally not re-walked on later starts.
+python3 - "$(id -u "$user")" /var/cache/crabbox <<'PY'
+import errno, fcntl, os, re, secrets, stat, sys, time
+
+uid = int(sys.argv[1])
+uid_bytes = str(uid).encode()
+cache_root = os.path.normpath(sys.argv[2])
+cache_root_real = os.path.realpath(cache_root)
+marker_uid = os.geteuid()
+marker_gid = os.getegid()
+marker_name = ".crabbox-cache-owned"
+lock_name = ".crabbox-cache-owned.lock"
+repair_name = ".crabbox-cache-owned.repair"
+caches = [
+    os.path.normpath(v)
+    for k, v in sorted(os.environ.items())
+    if re.fullmatch(r"CRABBOX_CACHE_VOLUME_PATH_[0-9]+", k) and v
+]
+cache_set = set(caches) | {os.path.realpath(p) for p in caches}
+cache_ids = set()
+for p in cache_set:
+    try:
+        st = os.stat(p)
+        cache_ids.add((st.st_dev, st.st_ino))
+    except OSError:
+        pass
+transient_errnos = (errno.ENOENT, errno.ENOTDIR, errno.ELOOP)
+
+def open_rel_dir(root_fd, parts):
+    cur_fd = os.dup(root_fd)
+    for part in parts:
+        try:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+        except OSError:
+            os.close(cur_fd)
+            raise
+        os.close(cur_fd)
+        cur_fd = next_fd
+    return cur_fd
+
+def walk_tree(root_fd, root_path, skip_set, skip_ids, skip_marker=False):
+    clean = True
+    stack = [((), root_path)]
+    while stack:
+        parts, rel_path = stack.pop()
+        if rel_path in skip_set:
+            continue
+        try:
+            cur_fd = open_rel_dir(root_fd, parts)
+        except OSError as exc:
+            if parts and exc.errno in transient_errnos:
+                clean = False
+                continue
+            raise
+        try:
+            cur_st = os.fstat(cur_fd)
+            if (cur_st.st_dev, cur_st.st_ino) in skip_ids:
+                continue
+            os.fchown(cur_fd, uid, -1)
+            with os.scandir(cur_fd) as it:
+                for entry in it:
+                    if skip_marker and not parts and (
+                        entry.name in (marker_name, lock_name, repair_name)
+                        or entry.name.startswith(marker_name + ".tmp.")
+                    ):
+                        continue
+                    child_path = os.path.normpath(os.path.join(rel_path, entry.name))
+                    if child_path in skip_set:
+                        continue
+                    try:
+                        st = os.lstat(entry.name, dir_fd=cur_fd)
+                    except OSError as exc:
+                        if exc.errno in transient_errnos:
+                            clean = False
+                            continue
+                        raise
+                    if (st.st_dev, st.st_ino) in skip_ids:
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        stack.append((parts + (entry.name,), child_path))
+                    else:
+                        try:
+                            os.chown(entry.name, uid, -1, dir_fd=cur_fd, follow_symlinks=False)
+                        except OSError as exc:
+                            if exc.errno in transient_errnos:
+                                clean = False
+                                continue
+                            raise
+        finally:
+            os.close(cur_fd)
+    return clean
+
+def marker_payload(excluded):
+    return b"\x00".join([uid_bytes] + sorted(excluded))
+
+def marker_state(dir_fd, current_excluded):
+    max_len = len(marker_payload(current_excluded))
+    try:
+        mfd = os.open(marker_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ELOOP, errno.EMLINK, errno.EISDIR, errno.ENXIO):
+            return "walk"
+        raise
+    try:
+        st = os.fstat(mfd)
+        if not (stat.S_ISREG(st.st_mode) and st.st_uid == marker_uid and st.st_size <= max_len):
+            return "walk"
+        chunks = []
+        remaining = max_len + 1
+        while remaining > 0:
+            buf = os.read(mfd, remaining)
+            if not buf:
+                break
+            chunks.append(buf)
+            remaining -= len(buf)
+        data = b"".join(chunks)
+        if len(data) > max_len or not data:
+            return "walk"
+        parts = data.split(b"\x00")
+        if parts[0] != uid_bytes:
+            return "walk"
+        prev_excluded = set(parts[1:])
+        if not prev_excluded.issubset(current_excluded):
+            return "walk"
+        return "exact" if prev_excluded == current_excluded else "update"
+    finally:
+        os.close(mfd)
+
+def write_marker(dir_fd, current_excluded):
+    tmp_name = f"{marker_name}.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+    fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dir_fd)
+    try:
+        os.fchown(fd, marker_uid, marker_gid)
+        os.fchmod(fd, 0o644)
+        payload = marker_payload(current_excluded)
+        view = memoryview(payload)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+    except BaseException:
+        os.close(fd)
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    try:
+        os.replace(tmp_name, marker_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except OSError:
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+
+def repair_nested_ancestors(root_fd, cache_path, current_excluded, skip_set, skip_ids):
+    for rel_bytes in current_excluded:
+        parts = tuple(p for p in os.fsdecode(rel_bytes).split(os.sep) if p)
+        for depth in range(1, len(parts)):
+            prefix_parts = parts[:depth]
+            anc_path = os.path.normpath(os.path.join(cache_path, *prefix_parts))
+            if anc_path in skip_set:
+                break
+            try:
+                anc_fd = open_rel_dir(root_fd, prefix_parts)
+            except OSError as exc:
+                if exc.errno in transient_errnos:
+                    break
+                raise
+            try:
+                anc_st = os.fstat(anc_fd)
+                if (anc_st.st_dev, anc_st.st_ino) in skip_ids:
+                    break
+                os.fchown(anc_fd, uid, -1)
+            finally:
+                os.close(anc_fd)
+
+def is_valid_lock_stat(st):
+    return (
+        stat.S_ISREG(st.st_mode)
+        and st.st_uid == marker_uid
+        and stat.S_IMODE(st.st_mode) == 0o600
+        and st.st_nlink == 1
+    )
+
+def recover_invalid_lock(dir_fd):
+    try:
+        os.mkdir(repair_name, 0o700, dir_fd=dir_fd)
+    except FileExistsError:
+        try:
+            rst = os.lstat(repair_name, dir_fd=dir_fd)
+            if not stat.S_ISDIR(rst.st_mode):
+                try:
+                    os.unlink(repair_name, dir_fd=dir_fd)
+                except OSError:
+                    return False
+            elif rst.st_uid != marker_uid or stat.S_IMODE(rst.st_mode) != 0o700:
+                return False
+            elif time.time() - rst.st_mtime > 2.0:
+                try:
+                    os.rmdir(repair_name, dir_fd=dir_fd)
+                except OSError:
+                    return False
+        except FileNotFoundError:
+            pass
+        time.sleep(0.05)
+        return True
+    try:
+        try:
+            st = os.lstat(lock_name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return True
+        if is_valid_lock_stat(st):
+            return True
+        if stat.S_ISDIR(st.st_mode):
+            return False
+        try:
+            os.unlink(lock_name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return True
+        except IsADirectoryError:
+            return False
+        return True
+    finally:
+        try:
+            os.rmdir(repair_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+
+def acquire_init_lock(dir_fd, cache_path):
+    for _ in range(80):
+        lfd = None
+        try:
+            lfd = os.open(lock_name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+            try:
+                os.fchown(lfd, marker_uid, marker_gid)
+                os.fchmod(lfd, 0o600)
+            except BaseException:
+                os.close(lfd)
+                raise
+        except FileExistsError:
+            try:
+                lfd = os.open(lock_name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+            except OSError as exc:
+                if exc.errno == errno.ENOENT:
+                    continue
+                if exc.errno == errno.EISDIR:
+                    return None
+                if exc.errno not in (errno.ELOOP, errno.EMLINK, errno.ENXIO, errno.EACCES):
+                    raise
+                lfd = None
+            if lfd is not None:
+                st = os.fstat(lfd)
+                if stat.S_ISDIR(st.st_mode):
+                    os.close(lfd)
+                    return None
+                if not is_valid_lock_stat(st):
+                    os.close(lfd)
+                    lfd = None
+            if lfd is None:
+                if not recover_invalid_lock(dir_fd):
+                    return None
+                continue
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_EX)
+        except OSError as exc:
+            os.close(lfd)
+            if exc.errno in (errno.EBADF, errno.EINVAL, errno.ENOLCK, errno.ENOSYS, errno.EOPNOTSUPP):
+                return None
+            raise
+        try:
+            cur = os.lstat(lock_name, dir_fd=dir_fd)
+            held = os.fstat(lfd)
+            if is_valid_lock_stat(cur) and (cur.st_dev, cur.st_ino) == (held.st_dev, held.st_ino):
+                return lfd
+        except FileNotFoundError:
+            pass
+        os.close(lfd)
+    raise RuntimeError(f"failed to acquire cache ownership lock for {cache_path}")
+
+def open_cache_dir(cache_path):
+    parents = [
+        p for p in caches
+        if p != cache_path and cache_path.startswith("/" if p == "/" else p + "/")
+    ]
+    if not parents:
+        try:
+            return os.open(cache_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            os.makedirs(cache_path, exist_ok=True)
+            return os.open(cache_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    nearest = max(parents, key=len)
+    rel_parts = tuple(p for p in os.path.relpath(cache_path, nearest).split(os.sep) if p)
+    pfd = open_cache_dir(nearest)
+    try:
+        cur_fd = os.dup(pfd)
+        for part in rel_parts:
+            try:
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+            except FileNotFoundError:
+                os.mkdir(part, 0o755, dir_fd=cur_fd)
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+            except BaseException:
+                os.close(cur_fd)
+                raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    finally:
+        os.close(pfd)
+
+def inside_cache(path):
+    return any(path == c or path.startswith("/" if c == "/" else c + "/") for c in cache_set)
+
+if not inside_cache(cache_root) and not inside_cache(cache_root_real):
+    try:
+        cache_root_fd = os.open(cache_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK, errno.ENOTDIR):
+            os.chown(cache_root, uid, -1, follow_symlinks=False)
+            cache_root_fd = None
+        else:
+            raise
+    if cache_root_fd is not None:
+        try:
+            walk_tree(cache_root_fd, cache_root, cache_set, cache_ids, skip_marker=False)
+        finally:
+            os.close(cache_root_fd)
+
+for cache_path in caches:
+    try:
+        dir_fd = open_cache_dir(cache_path)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EMLINK, errno.ENOTDIR):
+            if os.path.ismount(cache_path):
+                dir_fd = os.open(cache_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            else:
+                continue
+        else:
+            raise
+    cache_real = os.path.realpath(cache_path)
+    prefix = "/" if cache_path == "/" else cache_path + "/"
+    real_prefix = "/" if cache_real == "/" else cache_real + "/"
+    current_excluded = {
+        os.fsencode(os.path.relpath(p, cache_path))
+        for p in caches
+        if p != cache_path and p.startswith(prefix)
+    } | {
+        os.fsencode(os.path.relpath(os.path.realpath(p), cache_real))
+        for p in caches
+        if os.path.realpath(p) != cache_real and os.path.realpath(p).startswith(real_prefix)
+    }
+    try:
+        dir_st = os.fstat(dir_fd)
+        self_id = (dir_st.st_dev, dir_st.st_ino)
+        cache_ids.add(self_id)
+        other_paths = cache_set - {cache_path, cache_real}
+        other_ids = cache_ids - {self_id}
+        if marker_state(dir_fd, current_excluded) == "exact":
+            repair_nested_ancestors(dir_fd, cache_path, current_excluded, other_paths, other_ids)
+            continue
+        lock_fd = acquire_init_lock(dir_fd, cache_path)
+        try:
+            state = marker_state(dir_fd, current_excluded)
+            if state == "exact":
+                repair_nested_ancestors(dir_fd, cache_path, current_excluded, other_paths, other_ids)
+                continue
+            if state == "update":
+                repair_nested_ancestors(dir_fd, cache_path, current_excluded, other_paths, other_ids)
+                if lock_fd is not None:
+                    write_marker(dir_fd, current_excluded)
+                continue
+            try:
+                os.unlink(marker_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            if walk_tree(dir_fd, cache_path, other_paths, other_ids, skip_marker=True) and lock_fd is not None:
+                write_marker(dir_fd, current_excluded)
+        finally:
+            if lock_fd is not None:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(lock_fd)
+    finally:
+        os.close(dir_fd)
+PY
 if command -v sudo >/dev/null 2>&1; then
   printf '%s ALL=(ALL) NOPASSWD:ALL\n' "$user" > /etc/sudoers.d/crabbox
   chmod 440 /etc/sudoers.d/crabbox
