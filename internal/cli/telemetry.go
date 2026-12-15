@@ -99,51 +99,164 @@ df -PB1 / 2>/dev/null | awk 'NR==2 { print "diskTotalBytes="$2; print "diskUsedB
 if [ -r /proc/uptime ]; then awk '{printf "uptimeSeconds=%.0f\n", $1}' /proc/uptime; fi
 cg_root="${CRABBOX_TELEMETRY_CGROUP_ROOT:-/sys/fs/cgroup}"
 cg_proc="${CRABBOX_TELEMETRY_PROC_CGROUP:-/proc/self/cgroup}"
+cg_mountinfo="${CRABBOX_TELEMETRY_MOUNTINFO:-/proc/self/mountinfo}"
+cg_safe_rel() {
+  case "$1" in
+    /*) ;;
+    *) return 1 ;;
+  esac
+  case "/$1/" in
+    */../*) return 1 ;;
+  esac
+  return 0
+}
+cg_has_v2() {
+  [ -r "$1/cpu.max" ] || [ -r "$1/memory.max" ] || [ -r "$1/pids.max" ] || [ -r "$1/memory.current" ] || [ -r "$1/pids.current" ]
+}
+cg_strip_mount_root() {
+  _mr="$1"
+  _rel="$2"
+  if [ "$_mr" = "/" ]; then
+    printf '%s' "$_rel"
+    return 0
+  fi
+  if [ "$_rel" = "$_mr" ]; then
+    printf '%s' ""
+    return 0
+  fi
+  case "$_rel" in
+    "$_mr"/*) printf '%s' "${_rel#"$_mr"}"; return 0 ;;
+  esac
+  return 1
+}
 cg_v2=""
 if [ -r "$cg_proc" ]; then
-  cg_rel=$(awk -F: '$1 == "0" && $2 == "" && $3 ~ /^\// && $3 !~ /\.\./ {print $3; exit}' "$cg_proc")
-  if [ -n "$cg_rel" ] && [ "$cg_rel" != "/" ] && { [ -r "$cg_root$cg_rel/cpu.max" ] || [ -r "$cg_root$cg_rel/memory.max" ]; }; then
-    cg_v2="$cg_root$cg_rel"
+  cg_rel=$(awk '/^0::/ { sub(/^0::/, ""); print; exit }' "$cg_proc")
+  if [ -n "$cg_rel" ] && cg_safe_rel "$cg_rel"; then
+    if [ -r "$cg_mountinfo" ]; then
+      cg_mroot=$(awk '{ for (i=1; i<=NF; i++) if ($i == "-") { if ($(i+1) == "cgroup2") { print $4; exit } break } }' "$cg_mountinfo")
+      cg_mpoint=$(awk '{ for (i=1; i<=NF; i++) if ($i == "-") { if ($(i+1) == "cgroup2") { print $5; exit } break } }' "$cg_mountinfo")
+      if [ -n "$cg_mroot" ] && [ -n "$cg_mpoint" ]; then
+        if [ -n "${CRABBOX_TELEMETRY_CGROUP_ROOT:-}" ]; then cg_mpoint="$cg_root"; fi
+        if cg_sub=$(cg_strip_mount_root "$cg_mroot" "$cg_rel") && cg_has_v2 "$cg_mpoint$cg_sub"; then
+          cg_v2="$cg_mpoint$cg_sub"
+        fi
+      fi
+    else
+      if [ "$cg_rel" != "/" ] && cg_has_v2 "$cg_root$cg_rel"; then
+        cg_v2="$cg_root$cg_rel"
+      elif cg_has_v2 "$cg_root"; then
+        cg_v2="$cg_root"
+      fi
+    fi
   fi
 fi
-if [ -z "$cg_v2" ] && { [ -r "$cg_root/cpu.max" ] || [ -r "$cg_root/memory.max" ]; }; then
+if [ -z "$cg_v2" ] && [ ! -r "$cg_proc" ] && cg_has_v2 "$cg_root"; then
   cg_v2="$cg_root"
 fi
 if [ -n "$cg_v2" ]; then
   echo "cgroupVersion=v2"
   if [ -r "$cg_v2/cpu.max" ]; then
-    awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $1 > 0 && $2 > 0 { printf "cgroupCpuQuotaCores=%.4f\n", $1/$2; exit }' "$cg_v2/cpu.max"
+    awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $1+0 > 0 && $2+0 > 0 { printf "cgroupCpuQuotaCores=%.4f\n", $1/$2; exit }' "$cg_v2/cpu.max"
   fi
   if [ -r "$cg_v2/memory.max" ]; then
-    awk '$1 ~ /^[0-9]+$/ && $1 > 0 { print "cgroupMemoryMaxBytes="$1; exit }' "$cg_v2/memory.max"
+    awk '$1 ~ /^[0-9]+$/ { print "cgroupMemoryMaxBytes="$1; exit }' "$cg_v2/memory.max"
   fi
   if [ -r "$cg_v2/memory.current" ]; then
     awk '$1 ~ /^[0-9]+$/ { print "cgroupMemoryUsedBytes="$1; exit }' "$cg_v2/memory.current"
   fi
   if [ -r "$cg_v2/pids.max" ]; then
-    awk '$1 ~ /^[0-9]+$/ && $1 > 0 { print "cgroupPidMax="$1; exit }' "$cg_v2/pids.max"
+    awk '$1 ~ /^[0-9]+$/ { print "cgroupPidMax="$1; exit }' "$cg_v2/pids.max"
   fi
   if [ -r "$cg_v2/pids.current" ]; then
     awk '$1 ~ /^[0-9]+$/ { print "cgroupPidCurrent="$1; exit }' "$cg_v2/pids.current"
   fi
-elif [ -r "$cg_root/cpu/cpu.cfs_quota_us" ] || [ -r "$cg_root/memory/memory.limit_in_bytes" ]; then
-  echo "cgroupVersion=v1"
-  if [ -r "$cg_root/cpu/cpu.cfs_quota_us" ] && [ -r "$cg_root/cpu/cpu.cfs_period_us" ]; then
-    q=$(cat "$cg_root/cpu/cpu.cfs_quota_us" 2>/dev/null)
-    p=$(cat "$cg_root/cpu/cpu.cfs_period_us" 2>/dev/null)
-    awk -v q="$q" -v p="$p" 'BEGIN { if (q ~ /^[0-9]+$/ && p ~ /^[0-9]+$/ && q > 0 && p > 0) printf "cgroupCpuQuotaCores=%.4f\n", q/p }'
-  fi
-  if [ -r "$cg_root/memory/memory.limit_in_bytes" ]; then
-    awk '$1 ~ /^[0-9]+$/ && $1 > 0 && $1 < 9000000000000000000 { print "cgroupMemoryMaxBytes="$1; exit }' "$cg_root/memory/memory.limit_in_bytes"
-  fi
-  if [ -r "$cg_root/memory/memory.usage_in_bytes" ]; then
-    awk '$1 ~ /^[0-9]+$/ { print "cgroupMemoryUsedBytes="$1; exit }' "$cg_root/memory/memory.usage_in_bytes"
-  fi
-  if [ -r "$cg_root/pids/pids.max" ]; then
-    awk '$1 ~ /^[0-9]+$/ && $1 > 0 { print "cgroupPidMax="$1; exit }' "$cg_root/pids/pids.max"
-  fi
-  if [ -r "$cg_root/pids/pids.current" ]; then
-    awk '$1 ~ /^[0-9]+$/ { print "cgroupPidCurrent="$1; exit }' "$cg_root/pids/pids.current"
+else
+  cg_v1_dir() {
+    _ctrl="$1"
+    _file="$2"
+    _rel=""
+    if [ -r "$cg_proc" ]; then
+      _rel=$(awk -v c="$_ctrl" '{
+        i = index($0, ":"); if (i == 0) next;
+        rest = substr($0, i + 1);
+        j = index(rest, ":"); if (j == 0) next;
+        ctrls = substr(rest, 1, j - 1);
+        path = substr(rest, j + 1);
+        n = split(ctrls, a, ",");
+        for (k = 1; k <= n; k++) if (a[k] == c) { print path; exit }
+      }' "$cg_proc")
+    fi
+    if [ -n "$_rel" ] && ! cg_safe_rel "$_rel"; then return 1; fi
+    _base=""
+    _mroot="/"
+    if [ -r "$cg_mountinfo" ]; then
+      _mi=$(awk -v c="$_ctrl" '{
+        for (i=1; i<=NF; i++) if ($i == "-") {
+          if ($(i+1) == "cgroup") {
+            n = split($(i+3), a, ",");
+            for (k=1; k<=n; k++) if (a[k] == c) { print $4 "\t" $5; exit }
+          }
+          break
+        }
+      }' "$cg_mountinfo")
+      if [ -n "$_mi" ]; then
+        _mroot=$(printf '%s' "$_mi" | cut -f1)
+        _base=$(printf '%s' "$_mi" | cut -f2)
+        if [ -n "${CRABBOX_TELEMETRY_CGROUP_ROOT:-}" ]; then
+          _suffix="${_base#/sys/fs/cgroup}"
+          _base="$cg_root$_suffix"
+        fi
+      fi
+    fi
+    if [ -z "$_base" ]; then
+      for _cand in "$cg_root/$_ctrl" "$cg_root/$_ctrl,cpuacct" "$cg_root/cpuacct,$_ctrl"; do
+        if [ -d "$_cand" ]; then _base="$_cand"; break; fi
+      done
+    fi
+    [ -n "$_base" ] || return 1
+    if [ -n "$_rel" ]; then
+      if _sub=$(cg_strip_mount_root "$_mroot" "$_rel") && [ -r "$_base$_sub/$_file" ]; then
+        printf '%s' "$_base$_sub"
+        return 0
+      fi
+      if [ ! -r "$cg_mountinfo" ] && [ -r "$_base/$_file" ]; then
+        printf '%s' "$_base"
+        return 0
+      fi
+      return 1
+    fi
+    [ -r "$_base/$_file" ] && printf '%s' "$_base" && return 0
+    return 1
+  }
+  cg_v1_cpu=$(cg_v1_dir cpu cpu.cfs_quota_us 2>/dev/null || true)
+  cg_v1_mem=$(cg_v1_dir memory memory.limit_in_bytes 2>/dev/null || cg_v1_dir memory memory.usage_in_bytes 2>/dev/null || true)
+  cg_v1_pids=$(cg_v1_dir pids pids.max 2>/dev/null || cg_v1_dir pids pids.current 2>/dev/null || true)
+  if [ -n "$cg_v1_cpu" ] || [ -n "$cg_v1_mem" ] || [ -n "$cg_v1_pids" ]; then
+    echo "cgroupVersion=v1"
+    if [ -n "$cg_v1_cpu" ] && [ -r "$cg_v1_cpu/cpu.cfs_quota_us" ] && [ -r "$cg_v1_cpu/cpu.cfs_period_us" ]; then
+      q=$(cat "$cg_v1_cpu/cpu.cfs_quota_us" 2>/dev/null)
+      p=$(cat "$cg_v1_cpu/cpu.cfs_period_us" 2>/dev/null)
+      awk -v q="$q" -v p="$p" 'BEGIN { if (q ~ /^[0-9]+$/ && p ~ /^[0-9]+$/ && q+0 > 0 && p+0 > 0) printf "cgroupCpuQuotaCores=%.4f\n", q/p }'
+    fi
+    if [ -n "$cg_v1_mem" ] && [ -r "$cg_v1_mem/memory.limit_in_bytes" ]; then
+      cg_bits="${CRABBOX_TELEMETRY_LONG_BIT:-$(getconf LONG_BIT 2>/dev/null || echo 64)}"
+      cg_page="${CRABBOX_TELEMETRY_PAGESIZE:-$(getconf PAGESIZE 2>/dev/null || echo 4096)}"
+      awk -v bits="$cg_bits" -v page="$cg_page" '$1 ~ /^[0-9]+$/ {
+        limit = (bits == 32) ? (2147483647 * page - page) : 9000000000000000000;
+        if ($1 + 0 < limit) print "cgroupMemoryMaxBytes="$1;
+        exit
+      }' "$cg_v1_mem/memory.limit_in_bytes"
+    fi
+    if [ -n "$cg_v1_mem" ] && [ -r "$cg_v1_mem/memory.usage_in_bytes" ]; then
+      awk '$1 ~ /^[0-9]+$/ { print "cgroupMemoryUsedBytes="$1; exit }' "$cg_v1_mem/memory.usage_in_bytes"
+    fi
+    if [ -n "$cg_v1_pids" ] && [ -r "$cg_v1_pids/pids.max" ]; then
+      awk '$1 ~ /^[0-9]+$/ { print "cgroupPidMax="$1; exit }' "$cg_v1_pids/pids.max"
+    fi
+    if [ -n "$cg_v1_pids" ] && [ -r "$cg_v1_pids/pids.current" ]; then
+      awk '$1 ~ /^[0-9]+$/ { print "cgroupPidCurrent="$1; exit }' "$cg_v1_pids/pids.current"
+    fi
   fi
 fi`
 }
@@ -189,11 +302,11 @@ func parseLeaseTelemetry(output string, capturedAt time.Time, source string) *Le
 		case "cgroupCpuQuotaCores":
 			hasMetric = setPositiveFloat(&telemetry.CgroupCPUQuotaCores, raw) || hasMetric
 		case "cgroupMemoryMaxBytes":
-			hasMetric = setPositiveInt64(&telemetry.CgroupMemoryMaxBytes, raw) || hasMetric
+			hasMetric = setNonNegativeInt64(&telemetry.CgroupMemoryMaxBytes, raw) || hasMetric
 		case "cgroupMemoryUsedBytes":
 			hasMetric = setInt64(&telemetry.CgroupMemoryUsedBytes, raw) || hasMetric
 		case "cgroupPidMax":
-			hasMetric = setPositiveInt64(&telemetry.CgroupPIDMax, raw) || hasMetric
+			hasMetric = setNonNegativeInt64(&telemetry.CgroupPIDMax, raw) || hasMetric
 		case "cgroupPidCurrent":
 			hasMetric = setInt64(&telemetry.CgroupPIDCurrent, raw) || hasMetric
 		}
@@ -232,9 +345,9 @@ func setInt64(dst **int64, raw string) bool {
 	return true
 }
 
-func setPositiveInt64(dst **int64, raw string) bool {
+func setNonNegativeInt64(dst **int64, raw string) bool {
 	value, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
-	if err != nil || value <= 0 {
+	if err != nil || value < 0 {
 		return false
 	}
 	*dst = &value
