@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -120,6 +121,7 @@ type options struct {
 	maxLeases               int
 	name, runtime, stateDir string
 	addresses               []string
+	frontDoorBind           string
 	noLAN                   bool
 	sshPort                 int
 	interval                time.Duration
@@ -185,12 +187,17 @@ func (Provider) RunAgent(ctx context.Context, cfg core.Config, rt core.Runtime, 
 	fs.StringVar(&o.name, "name", o.name, "Machine name")
 	o.addresses = append([]string(nil), cfg.Serve.AdvertiseAddresses...)
 	// The released singular environment variable remains a supported fallback.
-	if len(o.addresses) == 0 && os.Getenv("CRABBOX_SERVE_ADVERTISE_ADDRESS") != "" {
-		o.addresses = []string{os.Getenv("CRABBOX_SERVE_ADVERTISE_ADDRESS")}
+	if len(o.addresses) == 0 && strings.TrimSpace(os.Getenv("CRABBOX_SERVE_ADVERTISE_ADDRESS")) != "" {
+		o.addresses = []string{strings.TrimSpace(os.Getenv("CRABBOX_SERVE_ADVERTISE_ADDRESS"))}
 	}
 	if value, ok := os.LookupEnv("CRABBOX_SERVE_ADVERTISE_ADDRESSES"); ok {
-		o.addresses = strings.Split(value, ",")
+		if strings.TrimSpace(value) == "" {
+			o.addresses = nil
+		} else {
+			o.addresses = strings.Split(value, ",")
+		}
 	}
+	o.frontDoorBind = strings.TrimSpace(os.Getenv("CRABBOX_SERVE_FRONT_DOOR_BIND"))
 	o.noLAN = cfg.Serve.NoLANCandidates
 	if value, ok := os.LookupEnv("CRABBOX_SERVE_NO_LAN_CANDIDATES"); ok {
 		o.noLAN, err = strconv.ParseBool(value)
@@ -208,6 +215,7 @@ func (Provider) RunAgent(ctx context.Context, cfg core.Config, rt core.Runtime, 
 		return nil
 	})
 	fs.BoolVar(&o.noLAN, "no-lan-candidates", o.noLAN, "Disable automatic private LAN addresses")
+	fs.StringVar(&o.frontDoorBind, "front-door-bind", o.frontDoorBind, "Local IPv4 bind address for the SSH front door when advertised addresses are NAT/forwarded")
 	fs.IntVar(&o.sshPort, "ssh-port", o.sshPort, "Agent SSH front-door port (1-65535)")
 	fs.StringVar(&o.runtime, "runtime", o.runtime, "docker or podman")
 	fs.StringVar(&o.stateDir, "state-dir", o.stateDir, "Private agent state directory")
@@ -244,6 +252,23 @@ func (Provider) RunAgent(ctx context.Context, cfg core.Config, rt core.Runtime, 
 	}
 	if o.sshPort < 1 || o.sshPort > 65535 {
 		return fmt.Errorf("--ssh-port must be in 1-65535")
+	}
+	o.frontDoorBind = strings.TrimSpace(o.frontDoorBind)
+	if o.frontDoorBind != "" {
+		ip := net.ParseIP(o.frontDoorBind)
+		ip4 := ip.To4()
+		if ip == nil || ip4 == nil || ip4.IsUnspecified() || ip4.IsMulticast() || ip4.Equal(net.IPv4bcast) {
+			return fmt.Errorf("--front-door-bind must be a specific non-multicast IPv4 address: %q", o.frontDoorBind)
+		}
+		o.frontDoorBind = ip4.String()
+		if command == "run" || command == "install" {
+			if len(o.addresses) == 0 {
+				return fmt.Errorf("--front-door-bind requires --advertise-address (or CRABBOX_SERVE_ADVERTISE_ADDRESS)")
+			}
+			if _, err := detectCandidates(o.addresses, o.noLAN, nil); err != nil {
+				return err
+			}
+		}
 	}
 	if *probe {
 		if command != "status" {
@@ -348,7 +373,7 @@ func (Provider) RunAgent(ctx context.Context, cfg core.Config, rt core.Runtime, 
 	if err != nil {
 		return err
 	}
-	front, err := startFrontDoors(o.stateDir, candidates, o.sshPort, rt.Stderr)
+	front, err := startFrontDoors(o.stateDir, candidates, o.frontDoorBind, o.sshPort, rt.Stderr)
 	if err != nil {
 		return err
 	}
@@ -527,7 +552,7 @@ func (a *agent) poll(ctx context.Context) error {
 		if err != nil {
 			return &frontDoorAddressError{err}
 		}
-		bound, err := a.frontDoor.rebind(candidates, a.opts.sshPort, a.rt.Stderr)
+		bound, err := a.frontDoor.rebind(candidates, a.opts.frontDoorBind, a.opts.sshPort, a.rt.Stderr)
 		if err != nil {
 			return err
 		}

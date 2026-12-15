@@ -128,6 +128,9 @@ func serviceArguments(executable string, o options) []string {
 	for _, address := range o.addresses {
 		args = append(args, "--advertise-address", address)
 	}
+	if o.frontDoorBind != "" {
+		args = append(args, "--front-door-bind", o.frontDoorBind)
+	}
 	if o.noLAN {
 		args = append(args, "--no-lan-candidates")
 	}
