@@ -129,8 +129,13 @@ func (f *frontDoor) rebind(candidates []addressCandidate, bindAddress string, po
 	next := map[string]net.Listener{}
 	var bound []addressCandidate
 	if bindAddress != "" {
-		if len(candidates) == 0 {
-			return nil, &frontDoorAddressError{fmt.Errorf("no serve SSH front-door candidates configured for --front-door-bind")}
+		for _, candidate := range candidates {
+			if candidate.Kind == "explicit" || candidate.Address == bindAddress {
+				bound = append(bound, candidate)
+			}
+		}
+		if len(bound) == 0 {
+			return nil, &frontDoorAddressError{fmt.Errorf("no explicit or bound serve SSH front-door candidates configured for --front-door-bind")}
 		}
 		address := net.JoinHostPort(bindAddress, strconv.Itoa(port))
 		listener := f.listeners[address]
@@ -147,7 +152,6 @@ func (f *frontDoor) rebind(candidates []addressCandidate, bindAddress string, po
 			go f.accept(listener)
 		}
 		next[address] = listener
-		bound = append([]addressCandidate(nil), candidates...)
 	} else {
 		for _, candidate := range candidates {
 			address := net.JoinHostPort(candidate.Address, strconv.Itoa(port))

@@ -155,9 +155,15 @@ func TestServeFrontDoorBindSeparateFromAdvertise(t *testing.T) {
 	defer fFixed.Close()
 	fixedKey := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 	fixedListener := fFixed.listeners[fixedKey]
-	rebound, err := fFixed.rebind(advertised, "127.0.0.1", port, &log)
+	rebound, err := fFixed.rebind([]addressCandidate{
+		{"100.94.214.8", "explicit"},
+		{"192.168.1.10", "lan"},
+	}, "127.0.0.1", port, &log)
 	if err != nil || !reflect.DeepEqual(rebound, advertised) || fFixed.listeners[fixedKey] != fixedListener {
 		t.Fatalf("rebind fixed port rebound=%+v err=%v retained=%v", rebound, err, fFixed.listeners[fixedKey] == fixedListener)
+	}
+	if _, err := fFixed.rebind([]addressCandidate{{"192.168.1.10", "lan"}}, "127.0.0.1", port, &log); err == nil {
+		t.Fatal("expected unbound automatic LAN candidate with bindAddress to fail")
 	}
 	if _, err := fFixed.rebind(advertised, "192.0.2.254", port, &log); err == nil {
 		t.Fatal("expected unassignable bindAddress to fail")
@@ -177,7 +183,7 @@ func TestServeFrontDoorBindSeparateFromAdvertise(t *testing.T) {
 	if err := (Provider{}).RunAgent(context.Background(), core.Config{}, rt, []string{"install", "--memory", "1g", "--front-door-bind", "10.42.7.85"}); err == nil || !strings.Contains(err.Error(), "requires --advertise-address") {
 		t.Fatalf("missing advertise error=%v", err)
 	}
-	for _, bad := range []string{"::1", "0.0.0.0", "224.0.0.1", "not-an-ip"} {
+	for _, bad := range []string{"::1", "0.0.0.0", "224.0.0.1", "255.255.255.255", "not-an-ip"} {
 		if err := (Provider{}).RunAgent(context.Background(), core.Config{}, rt, []string{"install", "--memory", "1g", "--advertise-address", "100.94.214.8", "--front-door-bind", bad}); err == nil || !strings.Contains(err.Error(), "--front-door-bind must be") {
 			t.Fatalf("bad bind %q error=%v", bad, err)
 		}

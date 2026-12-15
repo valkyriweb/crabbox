@@ -256,10 +256,11 @@ func (Provider) RunAgent(ctx context.Context, cfg core.Config, rt core.Runtime, 
 	o.frontDoorBind = strings.TrimSpace(o.frontDoorBind)
 	if o.frontDoorBind != "" {
 		ip := net.ParseIP(o.frontDoorBind)
-		if ip == nil || ip.To4() == nil || ip.IsUnspecified() || ip.IsMulticast() {
+		ip4 := ip.To4()
+		if ip == nil || ip4 == nil || ip4.IsUnspecified() || ip4.IsMulticast() || ip4.Equal(net.IPv4bcast) {
 			return fmt.Errorf("--front-door-bind must be a specific non-multicast IPv4 address: %q", o.frontDoorBind)
 		}
-		o.frontDoorBind = ip.To4().String()
+		o.frontDoorBind = ip4.String()
 		if command == "run" || command == "install" {
 			if len(o.addresses) == 0 {
 				return fmt.Errorf("--front-door-bind requires --advertise-address (or CRABBOX_SERVE_ADVERTISE_ADDRESS)")
