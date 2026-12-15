@@ -103,13 +103,13 @@ func frontDoorHostKey(dir string) (ssh.Signer, error) {
 
 type frontDoorAddressError struct{ error }
 
-func startFrontDoors(dir string, candidates []addressCandidate, port int, log io.Writer) (*frontDoor, error) {
+func startFrontDoors(dir string, candidates []addressCandidate, bindAddress string, port int, log io.Writer) (*frontDoor, error) {
 	signer, err := frontDoorHostKey(dir)
 	if err != nil {
 		return nil, err
 	}
 	f := &frontDoor{listeners: map[string]net.Listener{}, signer: signer, leases: map[string]*frontLease{}, sockets: map[net.Conn]struct{}{}, handshakes: make(chan struct{}, frontDoorHandshakes)}
-	if _, err := f.rebind(candidates, port, log); err != nil {
+	if _, err := f.rebind(candidates, bindAddress, port, log); err != nil {
 		f.Close()
 		return nil, err
 	}
@@ -117,8 +117,10 @@ func startFrontDoors(dir string, candidates []addressCandidate, port int, log io
 }
 
 // Keep listeners for unchanged addresses (and all authenticated sessions).
-// Newly bound addresses are the only addresses published to the coordinator.
-func (f *frontDoor) rebind(candidates []addressCandidate, port int, log io.Writer) ([]addressCandidate, error) {
+// When bindAddress is empty, newly bound addresses are the only addresses published
+// to the coordinator. When bindAddress is set (for NAT/hostPort/forwarded setups),
+// one listener binds on bindAddress:port and all validated candidates are published.
+func (f *frontDoor) rebind(candidates []addressCandidate, bindAddress string, port int, log io.Writer) ([]addressCandidate, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.closed {
@@ -126,8 +128,11 @@ func (f *frontDoor) rebind(candidates []addressCandidate, port int, log io.Write
 	}
 	next := map[string]net.Listener{}
 	var bound []addressCandidate
-	for _, candidate := range candidates {
-		address := net.JoinHostPort(candidate.Address, strconv.Itoa(port))
+	if bindAddress != "" {
+		if len(candidates) == 0 {
+			return nil, &frontDoorAddressError{fmt.Errorf("no serve SSH front-door candidates configured for --front-door-bind")}
+		}
+		address := net.JoinHostPort(bindAddress, strconv.Itoa(port))
 		listener := f.listeners[address]
 		if listener == nil {
 			var err error
@@ -136,13 +141,32 @@ func (f *frontDoor) rebind(candidates []addressCandidate, port int, log io.Write
 				if log != nil {
 					fmt.Fprintf(log, "serve front door: bind %s: %v\n", address, err)
 				}
-				continue
+				return nil, &frontDoorAddressError{fmt.Errorf("bind serve SSH front door on %s: %w", address, err)}
 			}
 			f.wg.Add(1)
 			go f.accept(listener)
 		}
 		next[address] = listener
-		bound = append(bound, candidate)
+		bound = append([]addressCandidate(nil), candidates...)
+	} else {
+		for _, candidate := range candidates {
+			address := net.JoinHostPort(candidate.Address, strconv.Itoa(port))
+			listener := f.listeners[address]
+			if listener == nil {
+				var err error
+				listener, err = net.Listen("tcp4", address)
+				if err != nil {
+					if log != nil {
+						fmt.Fprintf(log, "serve front door: bind %s: %v\n", address, err)
+					}
+					continue
+				}
+				f.wg.Add(1)
+				go f.accept(listener)
+			}
+			next[address] = listener
+			bound = append(bound, candidate)
+		}
 	}
 	for address, listener := range f.listeners {
 		if next[address] == nil {

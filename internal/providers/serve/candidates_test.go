@@ -80,7 +80,7 @@ func TestServeCandidateMultiListenerRebind(t *testing.T) {
 	port := occupied.Addr().(*net.TCPAddr).Port
 	var log bytes.Buffer
 	candidates := []addressCandidate{{"127.0.0.1", "explicit"}, {lan, "explicit"}}
-	f, err := startFrontDoors(t.TempDir(), candidates, port, &log)
+	f, err := startFrontDoors(t.TempDir(), candidates, "", port, &log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,12 +90,12 @@ func TestServeCandidateMultiListenerRebind(t *testing.T) {
 	}
 	retained := f.listeners[net.JoinHostPort(lan, strconv.Itoa(port))]
 	occupied.Close()
-	bound, err := f.rebind(candidates, port, &log)
+	bound, err := f.rebind(candidates, "", port, &log)
 	if err != nil || len(bound) != 2 || f.listeners[net.JoinHostPort(lan, strconv.Itoa(port))] != retained {
 		t.Fatalf("rebind %v %v", bound, err)
 	}
 	before := f.signer.PublicKey().Marshal()
-	bound, err = f.rebind([]addressCandidate{{"127.0.0.1", "explicit"}}, port, &log)
+	bound, err = f.rebind([]addressCandidate{{"127.0.0.1", "explicit"}}, "", port, &log)
 	if err != nil || len(bound) != 1 || !bytes.Equal(before, f.signer.PublicKey().Marshal()) {
 		t.Fatalf("address change %v %v", bound, err)
 	}
@@ -103,8 +103,88 @@ func TestServeCandidateMultiListenerRebind(t *testing.T) {
 		conn.Close()
 		t.Fatal("old listener remains")
 	}
-	if _, err := f.rebind([]addressCandidate{{"192.0.2.254", "explicit"}}, port, &log); err == nil {
+	if _, err := f.rebind([]addressCandidate{{"192.0.2.254", "explicit"}}, "", port, &log); err == nil {
 		t.Fatal("zero bound accepted")
+	}
+}
+
+func TestServeFrontDoorBindSeparateFromAdvertise(t *testing.T) {
+	var log bytes.Buffer
+	advertised := []addressCandidate{{"100.94.214.8", "explicit"}}
+	f, err := startFrontDoors(t.TempDir(), advertised, "127.0.0.1", 0, &log)
+	if err != nil {
+		t.Fatalf("startFrontDoors with separate bind: %v", err)
+	}
+	defer f.Close()
+	if !reflect.DeepEqual(f.candidates, advertised) {
+		t.Fatalf("candidates=%+v want %+v", f.candidates, advertised)
+	}
+	if len(f.listeners) != 1 {
+		t.Fatalf("listeners=%d want 1", len(f.listeners))
+	}
+	var boundAddr string
+	var retained net.Listener
+	for _, l := range f.listeners {
+		boundAddr = l.Addr().String()
+		retained = l
+	}
+	conn, err := net.Dial("tcp4", boundAddr)
+	if err != nil {
+		t.Fatalf("dial bound front door %s: %v", boundAddr, err)
+	}
+	_ = conn.Close()
+	port := retained.Addr().(*net.TCPAddr).Port
+	// Rebind on an explicit port retains the existing listener and advertised candidates.
+	fFixed, err := startFrontDoors(t.TempDir(), advertised, "127.0.0.1", port+1, &log)
+	if err != nil {
+		// Fall back if port+1 is busy; pick an ephemeral port via probe-close.
+		ln, lerr := net.Listen("tcp4", "127.0.0.1:0")
+		if lerr != nil {
+			t.Fatal(lerr)
+		}
+		freePort := ln.Addr().(*net.TCPAddr).Port
+		_ = ln.Close()
+		fFixed, err = startFrontDoors(t.TempDir(), advertised, "127.0.0.1", freePort, &log)
+		if err != nil {
+			t.Fatalf("startFrontDoors fixed port: %v", err)
+		}
+		port = freePort
+	} else {
+		port = port + 1
+	}
+	defer fFixed.Close()
+	fixedKey := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	fixedListener := fFixed.listeners[fixedKey]
+	rebound, err := fFixed.rebind(advertised, "127.0.0.1", port, &log)
+	if err != nil || !reflect.DeepEqual(rebound, advertised) || fFixed.listeners[fixedKey] != fixedListener {
+		t.Fatalf("rebind fixed port rebound=%+v err=%v retained=%v", rebound, err, fFixed.listeners[fixedKey] == fixedListener)
+	}
+	if _, err := fFixed.rebind(advertised, "192.0.2.254", port, &log); err == nil {
+		t.Fatal("expected unassignable bindAddress to fail")
+	}
+	if _, err := fFixed.rebind(nil, "127.0.0.1", port, &log); err == nil {
+		t.Fatal("expected empty candidates with bindAddress to fail")
+	}
+
+	// RunAgent validation: --front-door-bind requires --advertise-address and valid specific non-multicast IPv4.
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	t.Setenv("CRABBOX_SERVE_ADVERTISE_ADDRESS", "")
+	t.Setenv("CRABBOX_SERVE_ADVERTISE_ADDRESSES", "")
+	t.Setenv("CRABBOX_SERVE_FRONT_DOOR_BIND", "")
+	rt := core.Runtime{Exec: serviceRunner{}, Stdout: io.Discard, Stderr: io.Discard}
+	if err := (Provider{}).RunAgent(context.Background(), core.Config{}, rt, []string{"install", "--memory", "1g", "--front-door-bind", "10.42.7.85"}); err == nil || !strings.Contains(err.Error(), "requires --advertise-address") {
+		t.Fatalf("missing advertise error=%v", err)
+	}
+	for _, bad := range []string{"::1", "0.0.0.0", "224.0.0.1", "not-an-ip"} {
+		if err := (Provider{}).RunAgent(context.Background(), core.Config{}, rt, []string{"install", "--memory", "1g", "--advertise-address", "100.94.214.8", "--front-door-bind", bad}); err == nil || !strings.Contains(err.Error(), "--front-door-bind must be") {
+			t.Fatalf("bad bind %q error=%v", bad, err)
+		}
+	}
+	args := strings.Join(serviceArguments("crabbox", options{addresses: []string{"100.94.214.8"}, frontDoorBind: "10.42.7.85"}), " ")
+	if !strings.Contains(args, "--advertise-address 100.94.214.8") || !strings.Contains(args, "--front-door-bind 10.42.7.85") {
+		t.Fatalf("serviceArguments missing front-door-bind: %s", args)
 	}
 }
 func TestServeCandidateFlagsOverrideConfiguration(t *testing.T) {
@@ -141,7 +221,7 @@ func TestServeCandidateFlagsOverrideConfiguration(t *testing.T) {
 
 func TestServeCandidateHeartbeatRebind(t *testing.T) {
 	lan := testServeLANAddress(t)
-	f, err := startFrontDoors(t.TempDir(), []addressCandidate{{"127.0.0.1", "explicit"}}, 0, io.Discard)
+	f, err := startFrontDoors(t.TempDir(), []addressCandidate{{"127.0.0.1", "explicit"}}, "", 0, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
