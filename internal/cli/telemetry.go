@@ -12,16 +12,16 @@ import (
 const leaseTelemetryTimeout = 5 * time.Second
 
 type LeaseTelemetry struct {
-	CapturedAt       string   `json:"capturedAt,omitempty"`
-	Source           string   `json:"source,omitempty"`
-	Load1            *float64 `json:"load1,omitempty"`
-	Load5            *float64 `json:"load5,omitempty"`
-	Load15           *float64 `json:"load15,omitempty"`
-	CPUCount         *int64   `json:"cpuCount,omitempty"`
-	MemoryUsedBytes  *int64   `json:"memoryUsedBytes,omitempty"`
-	MemoryTotalBytes *int64   `json:"memoryTotalBytes,omitempty"`
-	MemoryPercent    *float64 `json:"memoryPercent,omitempty"`
-	DiskUsedBytes    *int64   `json:"diskUsedBytes,omitempty"`
+	CapturedAt            string   `json:"capturedAt,omitempty"`
+	Source                string   `json:"source,omitempty"`
+	Load1                 *float64 `json:"load1,omitempty"`
+	Load5                 *float64 `json:"load5,omitempty"`
+	Load15                *float64 `json:"load15,omitempty"`
+	CPUCount              *int64   `json:"cpuCount,omitempty"`
+	MemoryUsedBytes       *int64   `json:"memoryUsedBytes,omitempty"`
+	MemoryTotalBytes      *int64   `json:"memoryTotalBytes,omitempty"`
+	MemoryPercent         *float64 `json:"memoryPercent,omitempty"`
+	DiskUsedBytes         *int64   `json:"diskUsedBytes,omitempty"`
 	DiskTotalBytes        *int64   `json:"diskTotalBytes,omitempty"`
 	DiskPercent           *float64 `json:"diskPercent,omitempty"`
 	UptimeSeconds         *int64   `json:"uptimeSeconds,omitempty"`
