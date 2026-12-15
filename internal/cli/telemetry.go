@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -21,9 +22,15 @@ type LeaseTelemetry struct {
 	MemoryTotalBytes *int64   `json:"memoryTotalBytes,omitempty"`
 	MemoryPercent    *float64 `json:"memoryPercent,omitempty"`
 	DiskUsedBytes    *int64   `json:"diskUsedBytes,omitempty"`
-	DiskTotalBytes   *int64   `json:"diskTotalBytes,omitempty"`
-	DiskPercent      *float64 `json:"diskPercent,omitempty"`
-	UptimeSeconds    *int64   `json:"uptimeSeconds,omitempty"`
+	DiskTotalBytes        *int64   `json:"diskTotalBytes,omitempty"`
+	DiskPercent           *float64 `json:"diskPercent,omitempty"`
+	UptimeSeconds         *int64   `json:"uptimeSeconds,omitempty"`
+	CgroupVersion         string   `json:"cgroupVersion,omitempty"`
+	CgroupCPUQuotaCores   *float64 `json:"cgroupCpuQuotaCores,omitempty"`
+	CgroupMemoryMaxBytes  *int64   `json:"cgroupMemoryMaxBytes,omitempty"`
+	CgroupMemoryUsedBytes *int64   `json:"cgroupMemoryUsedBytes,omitempty"`
+	CgroupPIDMax          *int64   `json:"cgroupPidMax,omitempty"`
+	CgroupPIDCurrent      *int64   `json:"cgroupPidCurrent,omitempty"`
 }
 
 type RunTelemetrySummary struct {
@@ -72,6 +79,8 @@ func collectLeaseTelemetryBestEffort(ctx context.Context, collector leaseTelemet
 
 func remoteLeaseTelemetryScript() string {
 	return `set +e
+LC_ALL=C
+export LC_ALL
 getconf _NPROCESSORS_ONLN 2>/dev/null | awk '$1 ~ /^[0-9]+$/ && $1 > 0 {print "cpuCount="$1; exit}'
 if [ -r /proc/loadavg ]; then awk '{print "load1="$1; print "load5="$2; print "load15="$3}' /proc/loadavg; fi
 if [ -r /proc/meminfo ]; then awk '
@@ -87,7 +96,56 @@ if [ -r /proc/meminfo ]; then awk '
     }
   }' /proc/meminfo; fi
 df -PB1 / 2>/dev/null | awk 'NR==2 { print "diskTotalBytes="$2; print "diskUsedBytes="$3; if ($2 > 0) printf "diskPercent=%.2f\n", $3*100/$2 }'
-if [ -r /proc/uptime ]; then awk '{printf "uptimeSeconds=%.0f\n", $1}' /proc/uptime; fi`
+if [ -r /proc/uptime ]; then awk '{printf "uptimeSeconds=%.0f\n", $1}' /proc/uptime; fi
+cg_root="${CRABBOX_TELEMETRY_CGROUP_ROOT:-/sys/fs/cgroup}"
+cg_proc="${CRABBOX_TELEMETRY_PROC_CGROUP:-/proc/self/cgroup}"
+cg_v2=""
+if [ -r "$cg_proc" ]; then
+  cg_rel=$(awk -F: '$1 == "0" && $2 == "" && $3 ~ /^\// && $3 !~ /\.\./ {print $3; exit}' "$cg_proc")
+  if [ -n "$cg_rel" ] && [ "$cg_rel" != "/" ] && { [ -r "$cg_root$cg_rel/cpu.max" ] || [ -r "$cg_root$cg_rel/memory.max" ]; }; then
+    cg_v2="$cg_root$cg_rel"
+  fi
+fi
+if [ -z "$cg_v2" ] && { [ -r "$cg_root/cpu.max" ] || [ -r "$cg_root/memory.max" ]; }; then
+  cg_v2="$cg_root"
+fi
+if [ -n "$cg_v2" ]; then
+  echo "cgroupVersion=v2"
+  if [ -r "$cg_v2/cpu.max" ]; then
+    awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ && $1 > 0 && $2 > 0 { printf "cgroupCpuQuotaCores=%.4f\n", $1/$2; exit }' "$cg_v2/cpu.max"
+  fi
+  if [ -r "$cg_v2/memory.max" ]; then
+    awk '$1 ~ /^[0-9]+$/ && $1 > 0 { print "cgroupMemoryMaxBytes="$1; exit }' "$cg_v2/memory.max"
+  fi
+  if [ -r "$cg_v2/memory.current" ]; then
+    awk '$1 ~ /^[0-9]+$/ { print "cgroupMemoryUsedBytes="$1; exit }' "$cg_v2/memory.current"
+  fi
+  if [ -r "$cg_v2/pids.max" ]; then
+    awk '$1 ~ /^[0-9]+$/ && $1 > 0 { print "cgroupPidMax="$1; exit }' "$cg_v2/pids.max"
+  fi
+  if [ -r "$cg_v2/pids.current" ]; then
+    awk '$1 ~ /^[0-9]+$/ { print "cgroupPidCurrent="$1; exit }' "$cg_v2/pids.current"
+  fi
+elif [ -r "$cg_root/cpu/cpu.cfs_quota_us" ] || [ -r "$cg_root/memory/memory.limit_in_bytes" ]; then
+  echo "cgroupVersion=v1"
+  if [ -r "$cg_root/cpu/cpu.cfs_quota_us" ] && [ -r "$cg_root/cpu/cpu.cfs_period_us" ]; then
+    q=$(cat "$cg_root/cpu/cpu.cfs_quota_us" 2>/dev/null)
+    p=$(cat "$cg_root/cpu/cpu.cfs_period_us" 2>/dev/null)
+    awk -v q="$q" -v p="$p" 'BEGIN { if (q ~ /^[0-9]+$/ && p ~ /^[0-9]+$/ && q > 0 && p > 0) printf "cgroupCpuQuotaCores=%.4f\n", q/p }'
+  fi
+  if [ -r "$cg_root/memory/memory.limit_in_bytes" ]; then
+    awk '$1 ~ /^[0-9]+$/ && $1 > 0 && $1 < 9000000000000000000 { print "cgroupMemoryMaxBytes="$1; exit }' "$cg_root/memory/memory.limit_in_bytes"
+  fi
+  if [ -r "$cg_root/memory/memory.usage_in_bytes" ]; then
+    awk '$1 ~ /^[0-9]+$/ { print "cgroupMemoryUsedBytes="$1; exit }' "$cg_root/memory/memory.usage_in_bytes"
+  fi
+  if [ -r "$cg_root/pids/pids.max" ]; then
+    awk '$1 ~ /^[0-9]+$/ && $1 > 0 { print "cgroupPidMax="$1; exit }' "$cg_root/pids/pids.max"
+  fi
+  if [ -r "$cg_root/pids/pids.current" ]; then
+    awk '$1 ~ /^[0-9]+$/ { print "cgroupPidCurrent="$1; exit }' "$cg_root/pids/pids.current"
+  fi
+fi`
 }
 
 func parseLeaseTelemetry(output string, capturedAt time.Time, source string) *LeaseTelemetry {
@@ -124,6 +182,20 @@ func parseLeaseTelemetry(output string, capturedAt time.Time, source string) *Le
 			hasMetric = setFloat(&telemetry.DiskPercent, raw) || hasMetric
 		case "uptimeSeconds":
 			hasMetric = setInt64(&telemetry.UptimeSeconds, raw) || hasMetric
+		case "cgroupVersion":
+			if v := strings.TrimSpace(raw); v == "v1" || v == "v2" {
+				telemetry.CgroupVersion = v
+			}
+		case "cgroupCpuQuotaCores":
+			hasMetric = setPositiveFloat(&telemetry.CgroupCPUQuotaCores, raw) || hasMetric
+		case "cgroupMemoryMaxBytes":
+			hasMetric = setPositiveInt64(&telemetry.CgroupMemoryMaxBytes, raw) || hasMetric
+		case "cgroupMemoryUsedBytes":
+			hasMetric = setInt64(&telemetry.CgroupMemoryUsedBytes, raw) || hasMetric
+		case "cgroupPidMax":
+			hasMetric = setPositiveInt64(&telemetry.CgroupPIDMax, raw) || hasMetric
+		case "cgroupPidCurrent":
+			hasMetric = setInt64(&telemetry.CgroupPIDCurrent, raw) || hasMetric
 		}
 	}
 	if !hasMetric {
@@ -134,7 +206,16 @@ func parseLeaseTelemetry(output string, capturedAt time.Time, source string) *Le
 
 func setFloat(dst **float64, raw string) bool {
 	value, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
-	if err != nil || value < 0 {
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
+		return false
+	}
+	*dst = &value
+	return true
+}
+
+func setPositiveFloat(dst **float64, raw string) bool {
+	value, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value <= 0 {
 		return false
 	}
 	*dst = &value
@@ -143,11 +224,20 @@ func setFloat(dst **float64, raw string) bool {
 
 func setInt64(dst **int64, raw string) bool {
 	value, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
-	if err != nil || value < 0 {
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
 		return false
 	}
 	rounded := int64(value)
 	*dst = &rounded
+	return true
+}
+
+func setPositiveInt64(dst **int64, raw string) bool {
+	value, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || value <= 0 {
+		return false
+	}
+	*dst = &value
 	return true
 }
 
