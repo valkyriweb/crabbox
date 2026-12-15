@@ -110,7 +110,9 @@ func TestRemoteLeaseTelemetryScriptReadsCgroupLimits(t *testing.T) {
 	t.Run("cgroup v2 root mount (cgroupns)", func(t *testing.T) {
 		root := t.TempDir()
 		procFile := filepath.Join(t.TempDir(), "cgroup")
+		mountInfo := filepath.Join(t.TempDir(), "mountinfo")
 		writeFile(t, procFile, "0::/\n")
+		writeFile(t, mountInfo, "28 22 0:25 /unrelated /mnt/other rw - cgroup2 cgroup2 rw\n29 22 0:26 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n")
 		writeFile(t, filepath.Join(root, "cpu.max"), "200000 100000\n")
 		writeFile(t, filepath.Join(root, "memory.max"), "4294967296\n")
 		writeFile(t, filepath.Join(root, "memory.current"), "268435456\n")
@@ -121,6 +123,7 @@ func TestRemoteLeaseTelemetryScriptReadsCgroupLimits(t *testing.T) {
 		cmd.Env = append(os.Environ(),
 			"CRABBOX_TELEMETRY_CGROUP_ROOT="+root,
 			"CRABBOX_TELEMETRY_PROC_CGROUP="+procFile,
+			"CRABBOX_TELEMETRY_MOUNTINFO="+mountInfo,
 		)
 		out, err := cmd.Output()
 		if err != nil {

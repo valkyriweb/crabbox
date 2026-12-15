@@ -129,19 +129,32 @@ cg_strip_mount_root() {
   esac
   return 1
 }
+cg_unescape() {
+  awk -v s="$1" 'BEGIN {
+    gsub(/\\040/, " ", s);
+    gsub(/\\011/, "\t", s);
+    gsub(/\\012/, "\n", s);
+    gsub(/\\134/, "\\", s);
+    printf "%s", s;
+  }'
+}
 cg_v2=""
 if [ -r "$cg_proc" ]; then
   cg_rel=$(awk '/^0::/ { sub(/^0::/, ""); print; exit }' "$cg_proc")
   if [ -n "$cg_rel" ] && cg_safe_rel "$cg_rel"; then
     if [ -r "$cg_mountinfo" ]; then
-      cg_mroot=$(awk '{ for (i=1; i<=NF; i++) if ($i == "-") { if ($(i+1) == "cgroup2") { print $4; exit } break } }' "$cg_mountinfo")
-      cg_mpoint=$(awk '{ for (i=1; i<=NF; i++) if ($i == "-") { if ($(i+1) == "cgroup2") { print $5; exit } break } }' "$cg_mountinfo")
-      if [ -n "$cg_mroot" ] && [ -n "$cg_mpoint" ]; then
+      while IFS='	' read -r cg_mr_raw cg_mp_raw; do
+        [ -n "$cg_mr_raw" ] && [ -n "$cg_mp_raw" ] || continue
+        cg_mroot=$(cg_unescape "$cg_mr_raw")
+        cg_mpoint=$(cg_unescape "$cg_mp_raw")
         if [ -n "${CRABBOX_TELEMETRY_CGROUP_ROOT:-}" ]; then cg_mpoint="$cg_root"; fi
         if cg_sub=$(cg_strip_mount_root "$cg_mroot" "$cg_rel") && cg_has_v2 "$cg_mpoint$cg_sub"; then
           cg_v2="$cg_mpoint$cg_sub"
+          break
         fi
-      fi
+      done <<EOF_MI2
+$(awk '{ for (i=1; i<=NF; i++) if ($i == "-") { if ($(i+1) == "cgroup2") print $4 "\t" $5; break } }' "$cg_mountinfo")
+EOF_MI2
     else
       if [ "$cg_rel" != "/" ] && cg_has_v2 "$cg_root$cg_rel"; then
         cg_v2="$cg_root$cg_rel"
@@ -188,39 +201,53 @@ else
       }' "$cg_proc")
     fi
     if [ -n "$_rel" ] && ! cg_safe_rel "$_rel"; then return 1; fi
-    _base=""
-    _mroot="/"
     if [ -r "$cg_mountinfo" ]; then
-      _mi=$(awk -v c="$_ctrl" '{
-        for (i=1; i<=NF; i++) if ($i == "-") {
-          if ($(i+1) == "cgroup") {
-            n = split($(i+3), a, ",");
-            for (k=1; k<=n; k++) if (a[k] == c) { print $4 "\t" $5; exit }
-          }
-          break
-        }
-      }' "$cg_mountinfo")
-      if [ -n "$_mi" ]; then
-        _mroot=$(printf '%s' "$_mi" | cut -f1)
-        _base=$(printf '%s' "$_mi" | cut -f2)
+      _found=""
+      while IFS='	' read -r _mr_raw _mp_raw; do
+        [ -n "$_mr_raw" ] && [ -n "$_mp_raw" ] || continue
+        _mroot=$(cg_unescape "$_mr_raw")
+        _base=$(cg_unescape "$_mp_raw")
         if [ -n "${CRABBOX_TELEMETRY_CGROUP_ROOT:-}" ]; then
           _suffix="${_base#/sys/fs/cgroup}"
           _base="$cg_root$_suffix"
         fi
-      fi
-    fi
-    if [ -z "$_base" ]; then
-      for _cand in "$cg_root/$_ctrl" "$cg_root/$_ctrl,cpuacct" "$cg_root/cpuacct,$_ctrl"; do
-        if [ -d "$_cand" ]; then _base="$_cand"; break; fi
-      done
-    fi
-    [ -n "$_base" ] || return 1
-    if [ -n "$_rel" ]; then
-      if _sub=$(cg_strip_mount_root "$_mroot" "$_rel") && [ -r "$_base$_sub/$_file" ]; then
-        printf '%s' "$_base$_sub"
+        if [ -n "$_rel" ]; then
+          if _sub=$(cg_strip_mount_root "$_mroot" "$_rel") && [ -r "$_base$_sub/$_file" ]; then
+            _found="$_base$_sub"
+            break
+          fi
+        elif [ -r "$_base/$_file" ]; then
+          _found="$_base"
+          break
+        fi
+      done <<EOF_MI1
+$(awk -v c="$_ctrl" '{
+        for (i=1; i<=NF; i++) if ($i == "-") {
+          if ($(i+1) == "cgroup") {
+            n = split($(i+3), a, ",");
+            for (k=1; k<=n; k++) if (a[k] == c) { print $4 "\t" $5; break }
+          }
+          break
+        }
+      }' "$cg_mountinfo")
+EOF_MI1
+      if [ -n "$_found" ]; then
+        printf '%s' "$_found"
         return 0
       fi
-      if [ ! -r "$cg_mountinfo" ] && [ -r "$_base/$_file" ]; then
+      return 1
+    fi
+    _base=""
+    for _cand in "$cg_root/$_ctrl" "$cg_root/$_ctrl,cpuacct" "$cg_root/cpuacct,$_ctrl"; do
+      if [ -d "$_cand" ]; then _base="$_cand"; break; fi
+    done
+    [ -n "$_base" ] || return 1
+    if [ -n "$_rel" ]; then
+      if [ -r "$_base$_rel/$_file" ]; then
+        printf '%s' "$_base$_rel"
+        return 0
+      fi
+      if [ -r "$_base/$_file" ]; then
         printf '%s' "$_base"
         return 0
       fi
@@ -240,11 +267,14 @@ else
       awk -v q="$q" -v p="$p" 'BEGIN { if (q ~ /^[0-9]+$/ && p ~ /^[0-9]+$/ && q+0 > 0 && p+0 > 0) printf "cgroupCpuQuotaCores=%.4f\n", q/p }'
     fi
     if [ -n "$cg_v1_mem" ] && [ -r "$cg_v1_mem/memory.limit_in_bytes" ]; then
-      cg_bits="${CRABBOX_TELEMETRY_LONG_BIT:-$(getconf LONG_BIT 2>/dev/null || echo 64)}"
+      cg_bits="${CRABBOX_TELEMETRY_LONG_BIT:-$(getconf LONG_BIT 2>/dev/null || echo "")}"
       cg_page="${CRABBOX_TELEMETRY_PAGESIZE:-$(getconf PAGESIZE 2>/dev/null || echo 4096)}"
       awk -v bits="$cg_bits" -v page="$cg_page" '$1 ~ /^[0-9]+$/ {
-        limit = (bits == 32) ? (2147483647 * page - page) : 9000000000000000000;
-        if ($1 + 0 < limit) print "cgroupMemoryMaxBytes="$1;
+        v = $1 + 0;
+        if (v >= 9000000000000000000) exit;
+        if (bits == 32 && v >= (2147483647 * page - page)) exit;
+        if (bits == "" && (v == 8796093018112 || v >= (2147483647 * page - page))) exit;
+        print "cgroupMemoryMaxBytes="$1;
         exit
       }' "$cg_v1_mem/memory.limit_in_bytes"
     fi
