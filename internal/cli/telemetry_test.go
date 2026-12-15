@@ -251,4 +251,58 @@ func TestRemoteLeaseTelemetryScriptReadsCgroupLimits(t *testing.T) {
 			t.Fatalf("cgroupPidMax=%v, want 128", parsed.CgroupPIDMax)
 		}
 	})
+
+	t.Run("hybrid v2 pids with v1 cpu/memory and non-root unresolved omission", func(t *testing.T) {
+		root := t.TempDir()
+		procFile := filepath.Join(t.TempDir(), "cgroup")
+		writeFile(t, procFile, "0::/\n3:cpu:/lease1\n2:memory:/lease1\n")
+		writeFile(t, filepath.Join(root, "pids.current"), "5\n")
+		writeFile(t, filepath.Join(root, "cpu/lease1/cpu.cfs_quota_us"), "200000\n")
+		writeFile(t, filepath.Join(root, "cpu/lease1/cpu.cfs_period_us"), "100000\n")
+		writeFile(t, filepath.Join(root, "memory/lease1/memory.limit_in_bytes"), "10995116277760\n") // 10 TiB finite on 64-bit
+		writeFile(t, filepath.Join(root, "memory/lease1/memory.usage_in_bytes"), "65536\n")
+
+		cmd := exec.Command("sh", "-c", remoteLeaseTelemetryScript())
+		cmd.Env = append(os.Environ(),
+			"CRABBOX_TELEMETRY_CGROUP_ROOT="+root,
+			"CRABBOX_TELEMETRY_PROC_CGROUP="+procFile,
+			"CRABBOX_TELEMETRY_MOUNTINFO="+filepath.Join(t.TempDir(), "missing"),
+			"CRABBOX_TELEMETRY_LONG_BIT=64",
+		)
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("script failed: %v", err)
+		}
+		parsed := parseLeaseTelemetry(string(out), time.Now().UTC(), "ssh-linux")
+		if parsed == nil || parsed.CgroupVersion != "hybrid" {
+			t.Fatalf("parsed=%#v", parsed)
+		}
+		if parsed.CgroupCPUQuotaCores == nil || *parsed.CgroupCPUQuotaCores != 2 {
+			t.Fatalf("cgroupCpuQuotaCores=%v, want 2", parsed.CgroupCPUQuotaCores)
+		}
+		if parsed.CgroupMemoryMaxBytes == nil || *parsed.CgroupMemoryMaxBytes != 10995116277760 {
+			t.Fatalf("cgroupMemoryMaxBytes=%v, want 10995116277760 (10 TiB finite)", parsed.CgroupMemoryMaxBytes)
+		}
+		if parsed.CgroupPIDCurrent == nil || *parsed.CgroupPIDCurrent != 5 {
+			t.Fatalf("cgroupPidCurrent=%v, want 5", parsed.CgroupPIDCurrent)
+		}
+
+		// Non-root v2 path that does not exist under root must NOT substitute root metrics.
+		unresProc := filepath.Join(t.TempDir(), "cgroup-unresolved")
+		writeFile(t, unresProc, "0::/missing/child\n")
+		cmd2 := exec.Command("sh", "-c", remoteLeaseTelemetryScript())
+		cmd2.Env = append(os.Environ(),
+			"CRABBOX_TELEMETRY_CGROUP_ROOT="+root,
+			"CRABBOX_TELEMETRY_PROC_CGROUP="+unresProc,
+			"CRABBOX_TELEMETRY_MOUNTINFO="+filepath.Join(t.TempDir(), "missing"),
+		)
+		out2, err := cmd2.Output()
+		if err != nil {
+			t.Fatalf("script2 failed: %v", err)
+		}
+		parsed2 := parseLeaseTelemetry(string(out2), time.Now().UTC(), "ssh-linux")
+		if parsed2 != nil && parsed2.CgroupPIDCurrent != nil {
+			t.Fatalf("expected unresolved non-root cgroup to omit parent metrics, got %#v", parsed2)
+		}
+	})
 }
