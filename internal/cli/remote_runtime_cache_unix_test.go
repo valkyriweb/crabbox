@@ -76,4 +76,25 @@ func TestNativeRuntimeToolsHelperSafetyPOSIX(t *testing.T) {
 	if err := runHelper("probe", home, sha, fmt.Sprintf("%d", len(body)), "nonce3", dstFifo); err == nil {
 		t.Fatal("expected FIFO probe to fail without blocking")
 	}
+
+	// Publishing 3 distinct artifacts bounds retention to 2 entries (newest + 1 previous).
+	_ = os.Remove(artPath)
+	for i, content := range []string{"v1", "v2", "v3"} {
+		p := filepath.Join(root, fmt.Sprintf("src-%d", i))
+		b := []byte("#!/bin/sh\nprintf " + content + "\n")
+		if err := os.WriteFile(p, b, 0500); err != nil {
+			t.Fatal(err)
+		}
+		h := fmt.Sprintf("%x", sha256.Sum256(b))
+		if err := runHelper("publish", home, h, fmt.Sprintf("%d", len(b)), fmt.Sprintf("ret%d", i), p); err != nil {
+			t.Fatalf("publish %s: %v", content, err)
+		}
+	}
+	kept, err := os.ReadDir(filepath.Join(toolsRoot, "crabbox-runtime"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(kept) != 2 {
+		t.Fatalf("expected retention bound of 2 artifacts, got %d", len(kept))
+	}
 }

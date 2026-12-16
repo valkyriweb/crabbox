@@ -96,6 +96,9 @@ func TestNativeRuntimeCachePinsVerifiedInodes(t *testing.T) {
 }
 
 func TestNativeRuntimeCachePersistsAcrossEphemeralTmpInToolsVolume(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not available")
+	}
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
 	toolsRoot := filepath.Join(home, ".cache", "crabbox-tools")

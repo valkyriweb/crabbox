@@ -56,7 +56,7 @@ def open_dir_nofollow(parent_fd, name, create_0700=False, require_0700=False):
         fd = os.open(name, flags, dir_fd=parent_fd)
     st = os.fstat(fd)
     if (not stat.S_ISDIR(st.st_mode) or st.st_uid != euid or
-            (require_0700 and (stat.S_IMODE(st.st_mode) != 0o700))):
+            (require_0700 and ((stat.S_IMODE(st.st_mode) & ~stat.S_ISGID) != 0o700))):
         os.close(fd)
         return None
     return fd
@@ -169,6 +169,24 @@ if mode == "publish":
         dst_fd = -1
         os.replace(part_name, sha, src_dir_fd=rfd, dst_dir_fd=rfd)
         created = False
+        # Bound shared-volume retention to at most 2 content-addressed binaries
+        # (current + 1 concurrent/previous client version); active runs use private copies in /tmp.
+        entries = []
+        for entry in os.listdir(rfd):
+            if entry == sha or len(entry) != 64:
+                continue
+            try:
+                int(entry, 16)
+                est = os.lstat(entry, dir_fd=rfd)
+                entries.append((est.st_mtime, entry))
+            except (ValueError, OSError):
+                continue
+        entries.sort(reverse=True)
+        for _, old_entry in entries[1:]:
+            try:
+                os.unlink(old_entry, dir_fd=rfd)
+            except OSError:
+                pass
     except OSError:
         pass
     finally:
