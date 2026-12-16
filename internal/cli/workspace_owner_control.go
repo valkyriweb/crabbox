@@ -17,13 +17,13 @@ import (
 // master amortizes authentication without leaving a ControlPersist daemon behind.
 func startWorkspaceOwnerControl(ctx context.Context, target SSHTarget) (SSHTarget, func() error, error) {
 	noop := func() error { return nil }
-	relay := usesServeRelay(target) && serveRelayControlsFromContext(ctx) != nil
+	serveJump := usesServeJumpControl(target) && serveRelayControlsFromContext(ctx) != nil
 	if runtime.GOOS == "windows" || target.TargetOS == targetWindows ||
 		target.AuthSecret || target.AuthoritativeKnownHosts || target.SSHConfigProxy || target.SSHConfigFile != "" ||
-		(!relay && (target.NoControlMaster || target.ProxyCommand != "")) {
+		(!serveJump && (target.NoControlMaster || target.ProxyCommand != "")) {
 		return target, noop, nil
 	}
-	if relay {
+	if serveJump {
 		var err error
 		target, err = prepareServeRelayControl(ctx, target)
 		if err != nil {
