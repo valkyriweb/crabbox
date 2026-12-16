@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/openclaw/crabbox/internal/runtimeartifact"
@@ -191,6 +192,22 @@ func TestNativeRuntimeCachePersistsAcrossEphemeralTmpInToolsVolume(t *testing.T)
 	symlinkProbe.identity = first.identity
 	if out, err := runWithTmpCache(lease3Cache, nativeRuntimeCacheProbeScript(symlinkProbe)); err != nil || out != "CBX-CACHE-MISS\n" {
 		t.Fatalf("symlinked tools artifact accepted: %v: %q", err, out)
+	}
+
+	// FIFO in shared tools cache must not block the probe and must miss cleanly.
+	if err := os.Remove(toolsArt); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(toolsArt, 0600); err != nil {
+		t.Fatal(err)
+	}
+	fifoProbe := newRuntime("")
+	fifoProbe.identity = first.identity
+	if out, err := runWithTmpCache(lease3Cache, nativeRuntimeCacheProbeScript(fifoProbe)); err != nil || out != "CBX-CACHE-MISS\n" {
+		t.Fatalf("FIFO tools artifact accepted or blocked: %v: %q", err, out)
+	}
+	if _, err := os.Lstat(filepath.Dir(fifoProbe.path)); !os.IsNotExist(err) {
+		t.Fatalf("FIFO pin retained: %v", err)
 	}
 
 	// World-writable tools/crabbox-runtime directory must be ignored (miss cleanly, never exec).

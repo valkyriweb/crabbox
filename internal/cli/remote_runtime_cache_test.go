@@ -28,8 +28,8 @@ func TestNativeRuntimeCacheScriptSyntaxAndHexGuard(t *testing.T) {
 	probe := nativeRuntimeCacheProbeScript(r)
 	publish := nativeRuntimeCachePublishScript(r)
 	for name, script := range map[string]string{"probe": probe, "publish": publish} {
-		if !strings.Contains(script, ".cache/crabbox-tools") || !strings.Contains(script, validSHA) {
-			t.Fatalf("%s script missing persistent tools cache path", name)
+		if !strings.Contains(script, "CBX_TOOLS_CACHE_PY") || !strings.Contains(script, validSHA) {
+			t.Fatalf("%s script missing persistent tools cache helper", name)
 		}
 		if runtime.GOOS != "windows" {
 			if out, err := exec.Command("/bin/sh", "-n", "-c", script).CombinedOutput(); err != nil {
@@ -43,8 +43,8 @@ func TestNativeRuntimeCacheScriptSyntaxAndHexGuard(t *testing.T) {
 		path:     "/tmp/crabbox-runtime-0123456789abcdef0123456789abcdef/crabbox",
 		identity: runtimeartifact.Identity{SHA256: "../escape"},
 	}
-	if strings.Contains(nativeRuntimeCacheProbeScript(bad), "crabbox-tools") ||
-		strings.Contains(nativeRuntimeCachePublishScript(bad), "crabbox-tools") {
+	if strings.Contains(nativeRuntimeCacheProbeScript(bad), "CBX_TOOLS_CACHE_PY") ||
+		strings.Contains(nativeRuntimeCachePublishScript(bad), "CBX_TOOLS_CACHE_PY") {
 		t.Fatal("non-hex digest interpolated into persistent tools cache path")
 	}
 }
